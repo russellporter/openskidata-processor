@@ -1,6 +1,6 @@
 geopandas>=0.13.0
 shapely>=2.0.0
-pyproj>=3.4.0
+pyproj>=3.8.0
 numpy>=1.21.0
 
 # VIIRS data download dependencies
