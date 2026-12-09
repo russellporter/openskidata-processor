@@ -7,7 +7,6 @@
 # bypass the cooldown.
 version: 2
 updates:
-
   - package-ecosystem: npm
     directory: /
     schedule:
