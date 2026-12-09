@@ -1,4 +1,4 @@
-geopandas>=0.13.0
+geopandas>=1.2.1
 shapely>=2.0.0
 pyproj>=3.8.0
 numpy>=1.21.0
