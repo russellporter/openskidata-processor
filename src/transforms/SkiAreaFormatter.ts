@@ -86,13 +86,13 @@ function formatOpenStreetMapLanduse(
     return null;
   }
 
-  // We don't care about the value here, just get the status. The value is always "winter_sports".
-  const status = getStatusAndValue(
+  // The extract also includes member ways needed to assemble multipolygons.
+  const { status, value } = getStatusAndValue(
     "landuse",
     tags as { [key: string]: string },
-  ).status;
+  );
 
-  if (status === null) {
+  if (status === null || value !== "winter_sports") {
     return null;
   }
 

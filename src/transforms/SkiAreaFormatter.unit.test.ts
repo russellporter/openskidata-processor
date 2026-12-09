@@ -7,6 +7,28 @@ import {
 import { InputSkiAreaType, formatSkiArea } from "./SkiAreaFormatter.js";
 
 describe("SkiAreaFormatter", () => {
+  it("ignores polygon members without a winter-sports landuse", () => {
+    const feature: InputOpenStreetMapSkiAreaFeature = {
+      type: "Feature",
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [0, 0],
+          ],
+        ],
+      },
+      properties: { type: "way", id: 787087115, tags: { natural: "heath" } },
+    };
+
+    expect(
+      formatSkiArea(InputSkiAreaType.OPENSTREETMAP_LANDUSE)(feature),
+    ).toBeNull();
+  });
+
   it("formats OpenStreetMap ski area", () => {
     const feature: InputOpenStreetMapSkiAreaFeature = {
       type: "Feature",

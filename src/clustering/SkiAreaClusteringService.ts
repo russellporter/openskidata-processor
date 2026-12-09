@@ -401,6 +401,13 @@ export class SkiAreaClusteringService {
     );
 
     await performanceMonitor.withOperation(
+      "Assign unclaimed lifts and runs by partial ski area overlap",
+      async () => {
+        await this.database.assignObjectsByPartialSkiAreaOverlap();
+      },
+    );
+
+    await performanceMonitor.withOperation(
       "Assign nearby objects to OSM ski areas",
       async () => {
         await this.assignObjectsToSkiAreas({
@@ -798,6 +805,7 @@ export class SkiAreaClusteringService {
       const bufferedContext: SearchContext = {
         ...objectContext,
         bufferDistanceKm: maxDistanceInKilometers,
+        excludePartialSkiAreaMatches: true,
       };
 
       let geometryForSearch: GeoJSON.Geometry = object.geometry;
@@ -910,6 +918,7 @@ export class SkiAreaClusteringService {
     const bufferedContext: SearchContext = {
       ...context,
       bufferDistanceKm: maxSkiAreaMergeDistanceInKilometers,
+      excludePartialSkiAreaMatches: true,
     };
     const nearbyObjects = await this.database.findNearbyObjects(
       skiArea.geometry,

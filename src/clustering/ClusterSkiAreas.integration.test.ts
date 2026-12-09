@@ -1277,6 +1277,102 @@ it("associates backcountry run fully inside polygon openstreetmap ski area unles
   `);
 });
 
+it("uses the strongest partial overlap for unclaimed terrain without extending proximity searches", async () => {
+  const paths = TestHelpers.getFilePaths();
+  const boundary = (
+    west: number,
+    east: number,
+    south: number,
+    north: number,
+  ): GeoJSON.Polygon => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [west, south],
+        [east, south],
+        [east, north],
+        [west, north],
+        [west, south],
+      ],
+    ],
+  });
+  const skiArea = (id: string, west: number, east: number) =>
+    TestHelpers.mockSkiAreaFeature({
+      id,
+      sources: [{ type: SourceType.OPENSTREETMAP, id }],
+      geometry: boundary(west, east, 0, 0.02),
+    });
+  const lift = (id: string, west: number, east: number, lat: number) =>
+    TestHelpers.mockLiftFeature({
+      id,
+      name: id,
+      liftType: LiftType.ChairLift,
+      geometry: {
+        type: "LineString",
+        coordinates: [
+          [west, lat],
+          [east, lat],
+        ],
+      },
+    });
+  const site = TestHelpers.mockSkiAreaSiteFeature({
+    id: "site",
+    osmID: 1,
+    sources: [{ type: SourceType.OPENSTREETMAP, id: "relation/1" }],
+    activities: [],
+  });
+  TestHelpers.mockFeatureFiles(
+    [skiArea("west", 0, 0.04), skiArea("east", 0.01, 0.05), site],
+    [
+      lift("west-anchor", 0.003, 0.005, 0.003),
+      lift("east-anchor", 0.046, 0.048, 0.003),
+      lift("partial-lift", 0.006, 0.052, 0.01),
+      lift("beyond-partial-lift", 0.053, 0.054, 0.01),
+    ],
+    [
+      TestHelpers.mockRunFeature({
+        id: "partial-area",
+        geometry: boundary(0.006, 0.052, 0.012, 0.013),
+      }),
+      TestHelpers.mockRunFeature({
+        id: "fully-covered",
+        geometry: boundary(0.006, 0.039, 0.017, 0.018),
+      }),
+      TestHelpers.mockRunFeature({
+        id: "explicit-site-member",
+        geometry: boundary(0.006, 0.052, 0.015, 0.016),
+        skiAreas: [site],
+      }),
+    ],
+    paths.intermediate,
+  );
+
+  await clusterSkiAreas(paths.intermediate, paths.output, testConfig);
+
+  const lifts = TestHelpers.fileContents(paths.output.lifts).features.map(
+    simplifiedLiftFeature,
+  );
+  expect(lifts).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "partial-lift", skiAreas: ["east"] }),
+      expect.objectContaining({ id: "beyond-partial-lift", skiAreas: [] }),
+    ]),
+  );
+  const runs = TestHelpers.fileContents(paths.output.runs).features.map(
+    simplifiedRunFeature,
+  );
+  expect(runs).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "partial-area", skiAreas: ["east"] }),
+      expect.objectContaining({ id: "fully-covered", skiAreas: ["west"] }),
+      expect.objectContaining({
+        id: "explicit-site-member",
+        skiAreas: ["site"],
+      }),
+    ]),
+  );
+});
+
 it("associates lifts and runs adjacent to polygon openstreetmap ski area when no other polygon contains them", async () => {
   const paths = TestHelpers.getFilePaths();
   TestHelpers.mockFeatureFiles(
