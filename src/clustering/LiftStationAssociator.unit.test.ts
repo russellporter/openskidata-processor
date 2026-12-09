@@ -143,6 +143,7 @@ function makeDatabase(
     getAllSpots: async () => makeCursor([]),
     getObjectsForSkiArea: async () => [],
     markObjectsAsPartOfSkiArea: async () => {},
+    assignObjectsByPartialSkiAreaOverlap: async () => {},
     getNextUnassignedRun: async () => null,
     streamObjects: async function* () {},
     getObjectDerivedSkiAreaGeometry: async () => ({

@@ -363,6 +363,7 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
         spot_type TEXT,
         properties JSONB NOT NULL,
         only_in_ski_area_polygon BOOLEAN DEFAULT FALSE,
+        is_partial_ski_area_match BOOLEAN NOT NULL DEFAULT FALSE,
         geom GEOMETRY(Geometry, 4326)
       )
     `);
@@ -786,6 +787,10 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
       query += " AND (ski_areas = '[]'::jsonb OR ski_areas IS NULL)";
     }
 
+    if (context.excludePartialSkiAreaMatches) {
+      query += " AND NOT is_partial_ski_area_match";
+    }
+
     if (context.alreadyVisited.length > 0) {
       const placeholders = context.alreadyVisited
         .map((_: string, i: number) => `$${paramIndex + i}`)
@@ -851,6 +856,57 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
         [skiAreaIdJson, isInSkiAreaPolygon, sortedKeys],
       );
     });
+  }
+
+  async assignObjectsByPartialSkiAreaOverlap(): Promise<void> {
+    // Measure just the components of an intersection with the object's dimension.
+    // A polygon intersection can contain both polygonal pieces and boundary touches.
+    const query = `
+      WITH polygon_matches AS MATERIALIZED (
+        SELECT obj.key, area.key AS area_key,
+          CASE ST_Dimension(obj.geom)
+            WHEN 1 THEN
+              ST_Length(ST_CollectionExtract(ST_Intersection(obj.geom, area.geom), 2)::geography)
+              / NULLIF(ST_Length(ST_CollectionExtract(obj.geom, 2)::geography), 0)
+            WHEN 2 THEN
+              ST_Area(ST_CollectionExtract(ST_Intersection(obj.geom, area.geom), 3)::geography)
+              / NULLIF(ST_Area(ST_CollectionExtract(obj.geom, 3)::geography), 0)
+          END AS fraction
+        FROM objects AS area
+        JOIN objects AS obj ON ST_Intersects(obj.geom, area.geom)
+        WHERE area.type = $1 AND area.source = $2 AND area.is_polygon
+          AND obj.type IN ($3, $4)
+          AND NOT obj.only_in_ski_area_polygon
+          AND NOT obj.is_in_ski_area_site
+          AND obj.ski_areas = '[]'::jsonb
+          AND obj.activities != '[]'::jsonb
+          AND (area.activities = '[]'::jsonb
+            OR obj.activities ?| ARRAY(SELECT jsonb_array_elements_text(area.activities)))
+          AND NOT ST_CoveredBy(obj.geom, area.geom)
+      ), ranked AS (
+        SELECT key, area_key, fraction, ROW_NUMBER() OVER by_overlap AS match_rank,
+          LEAD(fraction) OVER by_overlap AS next_fraction
+        FROM polygon_matches
+        WHERE fraction >= 0.5
+        WINDOW by_overlap AS (PARTITION BY key ORDER BY fraction DESC)
+      )
+      UPDATE objects AS obj
+      SET ski_areas = jsonb_build_array(ranked.area_key),
+          is_basis_for_new_ski_area = false,
+          is_partial_ski_area_match = true
+      FROM ranked
+      WHERE obj.key = ranked.key
+        AND obj.ski_areas = '[]'::jsonb
+        AND ranked.match_rank = 1
+        AND ranked.fraction IS DISTINCT FROM ranked.next_fraction
+    `;
+
+    await this.executeQuery(query, [
+      FeatureType.SkiArea,
+      SourceType.OPENSTREETMAP,
+      FeatureType.Run,
+      FeatureType.Lift,
+    ]);
   }
 
   async getNextUnassignedRun(): Promise<MapObject | null> {
@@ -971,7 +1027,7 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
         WITH member_geometries AS (
           SELECT geom FROM objects 
           WHERE ski_areas @> $1::jsonb AND type != '${FeatureType.SkiArea}'
-            AND NOT only_in_ski_area_polygon
+            AND NOT only_in_ski_area_polygon AND NOT is_partial_ski_area_match
         ),
         ski_area_geometry AS (
           SELECT geom FROM objects 

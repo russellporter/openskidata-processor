@@ -131,6 +131,9 @@ export interface ClusteringDatabase {
     isInSkiAreaPolygon: boolean,
   ): Promise<void>;
 
+  /** Assign unclaimed lifts and runs to their best partial polygon match. */
+  assignObjectsByPartialSkiAreaOverlap(): Promise<void>;
+
   /**
    * Find the next unassigned run that can be used to generate a new ski area
    */
@@ -171,6 +174,7 @@ export interface SearchContext {
   id: string;
   activities: SkiAreaActivity[];
   excludeObjectsAlreadyInSkiArea?: boolean;
+  excludePartialSkiAreaMatches?: boolean;
   searchPolygon?: GeoJSON.Polygon | GeoJSON.MultiPolygon | null;
   searchType: "contains" | "intersects";
   isFixedSearchArea: boolean;
