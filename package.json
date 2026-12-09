@@ -45,7 +45,7 @@
     "@types/topojson-server": "^3",
     "@types/topojson-specification": "^1.0.5",
     "concurrently": "^10.1.0",
-    "nock": "^14.0.17",
+    "nock": "^15.0.6",
     "prettier": "^3.10.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
