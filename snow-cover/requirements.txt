@@ -17,4 +17,4 @@ asyncpg>=0.29.0
 
 # Testing dependencies
 pytest>=7.0.0
-pytest-cov>=4.0.0
+pytest-cov>=7.1.0
