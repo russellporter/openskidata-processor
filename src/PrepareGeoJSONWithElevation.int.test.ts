@@ -16,9 +16,10 @@ function mockElevationServer(code: number) {
   nock("http://elevation.example.com")
     .post("/")
     .times(10) // Allow multiple requests but not persistent across tests
-    .reply(code, (_, requestBody) => {
+    // nock 15 calls the reply function with the fetch Request as its only argument
+    .reply(code, async (request: Request) => {
       if (code === 200) {
-        const coordinates = requestBody as number[][];
+        const coordinates = (await request.json()) as number[][];
         return coordinates.map((_, index) => index);
       } else {
         return "";
