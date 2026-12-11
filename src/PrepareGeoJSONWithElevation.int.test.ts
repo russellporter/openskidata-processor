@@ -16,7 +16,7 @@ function mockElevationServer(code: number) {
   nock("http://elevation.example.com")
     .post("/")
     .times(10) // Allow multiple requests but not persistent across tests
-    .reply(code, (_, requestBody) => {
+    .reply(code, (_uri: string, requestBody: unknown) => {
       if (code === 200) {
         const coordinates = requestBody as number[][];
         return coordinates.map((_, index) => index);
