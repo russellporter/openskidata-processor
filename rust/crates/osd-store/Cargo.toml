@@ -1,0 +1,18 @@
+[package]
+name = "osd-store"
+description = "Packed coordinate arena and struct-of-arrays feature store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+geo-types.workspace = true
+thiserror.workspace = true
+openskidata-format.workspace = true
+sha1.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

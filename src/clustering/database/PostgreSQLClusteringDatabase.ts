@@ -41,14 +41,24 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
   private static readonly DEFAULT_BATCH_SIZE = 1000;
   private static readonly BULK_OPERATION_BATCH_SIZE = 5000;
 
+  /**
+   * Rows per multi-row INSERT.
+   *
+   * Each row binds 18 parameters and the wire protocol allows 65535 per statement, so the
+   * hard ceiling is around 3600 rows. This stays well below it: planning time grows with
+   * the statement size, and the round-trip saving is already almost entirely captured at
+   * this batch size.
+   */
+  private static readonly INSERT_ROWS_PER_STATEMENT = 500;
+
   // SQL statements
-  private static readonly INSERT_OBJECT_SQL = `
-    INSERT INTO objects
+  private static readonly OBJECT_COLUMNS = `
     (key, type, source, geometry, geom, is_polygon, activities, ski_areas,
      is_basis_for_new_ski_area, is_in_ski_area_polygon, is_in_ski_area_site,
      site_ski_areas, lift_type, station_ids, difficulty, viirs_pixels, spot_type,
-     properties, only_in_ski_area_polygon)
-    VALUES ($1, $2, $3, $4, ST_MakeValid(ST_Force2D(ST_GeomFromGeoJSON($5)), 'method=structure'), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+     properties, only_in_ski_area_polygon)`;
+
+  private static readonly OBJECT_UPSERT_CLAUSE = `
     ON CONFLICT (key) DO UPDATE SET
       type = EXCLUDED.type,
       source = EXCLUDED.source,
@@ -70,6 +80,23 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
       only_in_ski_area_polygon = EXCLUDED.only_in_ski_area_polygon
   `;
 
+  /** The single-row upsert, used by saveObject. */
+  private static readonly INSERT_OBJECT_SQL = `
+    INSERT INTO objects ${PostgreSQLClusteringDatabase.OBJECT_COLUMNS}
+    VALUES ($1, $2, $3, $4, ST_MakeValid(ST_Force2D(ST_GeomFromGeoJSON($5)), 'method=structure'), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+    ${PostgreSQLClusteringDatabase.OBJECT_UPSERT_CLAUSE}`;
+
+  /**
+   * The multi-row upsert, used by saveObjects. Shares its column list and conflict
+   * clause with the single-row statement above so the two cannot drift apart.
+   */
+  private static insertObjectsSQL(rowClauses: string[]): string {
+    return `
+    INSERT INTO objects ${PostgreSQLClusteringDatabase.OBJECT_COLUMNS}
+    VALUES ${rowClauses.join(",\n           ")}
+    ${PostgreSQLClusteringDatabase.OBJECT_UPSERT_CLAUSE}`;
+  }
+
   async initialize(): Promise<void> {
     // First connect to postgres database to create our temporary database
     const adminPoolConfig = getPostgresPoolConfig(
@@ -81,11 +108,24 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
     const adminPool = new Pool(adminPoolConfig);
 
     try {
-      // Create temporary database
       const adminClient = await adminPool.connect();
       try {
-        await adminClient.query(`CREATE DATABASE "${this.databaseName}"`);
-        console.log(`✅ Created temporary database: ${this.databaseName}`);
+        // Created from a template that already has PostGIS where one is available.
+        // CREATE EXTENSION postgis registers several thousand catalog entries and is by
+        // far the slowest part of standing up this database; copying a template that
+        // already contains them turns that into a file copy. Falls back to a plain
+        // database (and a CREATE EXTENSION below) when the template does not exist, so
+        // no deployment has to be changed for this to work.
+        const template = await this.findPostgisTemplate(adminClient);
+        await adminClient.query(
+          template
+            ? `CREATE DATABASE "${this.databaseName}" TEMPLATE "${template}"`
+            : `CREATE DATABASE "${this.databaseName}"`,
+        );
+        console.log(
+          `✅ Created temporary database: ${this.databaseName}` +
+            (template ? ` (from template ${template})` : ""),
+        );
       } finally {
         adminClient.release();
       }
@@ -164,9 +204,52 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
     console.log(
       `✅ Closed connections to clustering database: ${this.databaseName}`,
     );
-    console.log(
-      `   Database will be cleaned up automatically after 1 day if not in use`,
+
+    await this.dropDatabase();
+  }
+
+  /**
+   * Drops the per-run clustering database.
+   *
+   * This used to be left behind, relying on the janitor in scripts/init-postgres.sh to
+   * remove databases older than a day. That janitor only runs when the container starts,
+   * so a long-lived container accumulated one copy of the working set per run
+   * indefinitely — each carrying the full object table, two geometry representations and
+   * ten indexes.
+   *
+   * Set KEEP_CLUSTERING_DATABASE=1 to retain it for debugging a run's clustering state.
+   * Failure to drop is logged and otherwise ignored: the run's real work is already
+   * finished by this point, and the janitor remains as a backstop.
+   */
+  private async dropDatabase(): Promise<void> {
+    if (process.env.KEEP_CLUSTERING_DATABASE === "1") {
+      console.log(
+        `   Retaining ${this.databaseName} (KEEP_CLUSTERING_DATABASE=1)`,
+      );
+      return;
+    }
+
+    const adminPoolConfig = getPostgresPoolConfig(
+      "postgres",
+      this.postgresConfig,
     );
+    adminPoolConfig.connectionTimeoutMillis = 10000;
+    const adminPool = new Pool(adminPoolConfig);
+
+    try {
+      // WITH (FORCE) terminates any connection that outlived the pool shutdown above,
+      // so a stray client cannot keep the database alive. Supported since PostgreSQL 13.
+      await adminPool.query(
+        `DROP DATABASE IF EXISTS "${this.databaseName}" WITH (FORCE)`,
+      );
+      console.log(`✅ Dropped clustering database: ${this.databaseName}`);
+    } catch (error) {
+      console.warn(
+        `Warning: failed to drop clustering database ${this.databaseName}: ${error}`,
+      );
+    } finally {
+      await adminPool.end().catch(() => {});
+    }
   }
 
   private ensureInitialized(): Pool {
@@ -331,12 +414,44 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
     return { setParts, values };
   }
 
+  /**
+   * Finds a template database that already has PostGIS installed.
+   *
+   * Returns null when there is none, in which case the caller creates a plain database
+   * and enablePostGIS installs the extension the slow way.
+   */
+  private async findPostgisTemplate(
+    client: PoolClient,
+  ): Promise<string | null> {
+    const candidates = [
+      process.env.POSTGIS_TEMPLATE_DATABASE,
+      "template_postgis",
+      "postgis_template",
+    ].filter((name): name is string => !!name);
+
+    // Only the existence of the database is checked here. Whether it actually contains
+    // PostGIS cannot be seen from this connection, because pg_extension is per-database
+    // and this client is attached to `postgres`. That is fine: createTables still runs
+    // CREATE EXTENSION IF NOT EXISTS when the template turns out not to have it, so a
+    // misnamed template costs nothing beyond the work this was avoiding.
+    for (const candidate of candidates) {
+      const result = await client.query(
+        "SELECT 1 FROM pg_database WHERE datname = $1",
+        [candidate],
+      );
+      if (result.rows.length > 0) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   private async enablePostGIS(): Promise<void> {
     const pool = this.ensureInitialized();
 
-    // Enable PostGIS extension for spatial geometry types
+    // Still unconditional: cheap when the template already supplied PostGIS (a catalog
+    // lookup), and correct when it did not.
     await pool.query("CREATE EXTENSION IF NOT EXISTS postgis");
-    console.log("✅ PostGIS extension enabled");
   }
 
   private async createTables(): Promise<void> {
@@ -397,7 +512,13 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
       CREATE INDEX IF NOT EXISTS idx_type_ski_areas ON objects(type) WHERE ski_areas = '[]'::jsonb;
 
       -- Unassigned object queries (critical for clustering performance)
-      CREATE INDEX IF NOT EXISTS idx_unassigned_runs ON objects(type, is_basis_for_new_ski_area)
+      -- Indexed on key, not on (type, is_basis_for_new_ski_area): the partial predicate
+      -- already fixes both of those columns to constants, so indexing them stores no
+      -- information. Indexing key instead lets getNextUnassignedRun's
+      -- "ORDER BY key LIMIT 1" stop at the first index entry. Without it, that query has
+      -- to read every remaining unassigned run and sort them just to discard all but one,
+      -- once per generated ski area, which is quadratic over the generation pass.
+      CREATE INDEX IF NOT EXISTS idx_unassigned_runs ON objects(key)
         WHERE type = '${FeatureType.Run}' AND is_basis_for_new_ski_area = true;
 
       -- Source-specific queries with polygon filtering
@@ -432,18 +553,47 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
   async saveObjects(objects: MapObject[]): Promise<void> {
     this.ensureInitialized();
 
-    // Process in optimized batches for very large datasets
+    if (objects.length === 0) {
+      return;
+    }
+
+    // Collapsed by key, keeping the last occurrence. A multi-row upsert cannot touch the
+    // same row twice in one statement ("ON CONFLICT DO UPDATE command cannot affect row a
+    // second time"), and last-wins matches what sequential upserts did.
+    const deduplicated = new Map<string, MapObject>();
+    for (const object of objects) {
+      deduplicated.set(object._key, object);
+    }
+
     await this.processBatches(
-      objects,
-      PostgreSQLClusteringDatabase.BULK_OPERATION_BATCH_SIZE,
+      Array.from(deduplicated.values()),
+      PostgreSQLClusteringDatabase.INSERT_ROWS_PER_STATEMENT,
       async (batch, client) => {
+        // One statement per batch rather than one per object. Each row costs a network
+        // round trip otherwise, which at planet scale is the dominant cost of loading the
+        // clustering database.
+        const params: any[] = [];
+        const rowClauses: string[] = [];
+
         for (const object of batch) {
-          const params = this.mapObjectToSQLParams(object);
-          await client.query(
-            PostgreSQLClusteringDatabase.INSERT_OBJECT_SQL,
-            params,
-          );
+          const objectParams = this.mapObjectToSQLParams(object);
+          const base = params.length;
+          params.push(...objectParams);
+          // Column 5 is the geometry, which has to go through the same validity repair
+          // the single-row statement applies.
+          const placeholders = objectParams.map((_, index) => {
+            const position = base + index + 1;
+            return index === 4
+              ? `ST_MakeValid(ST_Force2D(ST_GeomFromGeoJSON($${position})), 'method=structure')`
+              : `$${position}`;
+          });
+          rowClauses.push(`(${placeholders.join(", ")})`);
         }
+
+        await client.query(
+          PostgreSQLClusteringDatabase.insertObjectsSQL(rowClauses),
+          params,
+        );
       },
     );
   }
@@ -800,6 +950,13 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
       paramIndex += context.alreadyVisited.length;
     }
 
+    // Row order here decides clustering membership, not just output ordering: it drives
+    // the traversal order in SkiAreaClusteringService.processFoundObjects, which narrows
+    // the activity set along each path, which determines which objects are reachable.
+    // Without this the result depends on the query plan, so it moves with work_mem,
+    // statistics and page layout.
+    query += " ORDER BY key";
+
     return performanceMonitor.measure(
       "Find nearby objects",
       async () => {
@@ -817,8 +974,12 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
   async getObjectsForSkiArea(skiAreaId: string): Promise<MapObject[]> {
     this.ensureInitialized();
 
-    const query = `SELECT * FROM objects 
-       WHERE ski_areas @> $1::jsonb AND type != '${FeatureType.SkiArea}'`;
+    // Ordered because the member list feeds computeViewportHint and skiAreaStatistics,
+    // both of which accumulate floating point sums whose result depends on summation
+    // order, and the places flatMap, whose output order is visible.
+    const query = `SELECT * FROM objects
+       WHERE ski_areas @> $1::jsonb AND type != '${FeatureType.SkiArea}'
+       ORDER BY key`;
     const rows = await this.executeQuery<any[]>(query, [
       JSON.stringify([skiAreaId]),
     ]);
@@ -912,10 +1073,15 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
   async getNextUnassignedRun(): Promise<MapObject | null> {
     this.ensureInitialized();
 
+    // Ordered because this picks the seed for each generated ski area, and the seed
+    // determines the root activity set, the shape of the resulting flood fill, and the
+    // ski area's id. An unordered LIMIT 1 returns whatever the heap yields, which made
+    // generated ski areas differ between runs of the same input.
     const query = `
-      SELECT * FROM objects 
-      WHERE type = '${FeatureType.Run}' 
+      SELECT * FROM objects
+      WHERE type = '${FeatureType.Run}'
         AND is_basis_for_new_ski_area = true
+      ORDER BY key
       LIMIT 1
     `;
 
@@ -934,20 +1100,27 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
     const pool = this.ensureInitialized();
     const batchSize = PostgreSQLClusteringDatabase.DEFAULT_BATCH_SIZE;
     const rowMapper = this.rowToMapObject;
-    const query = `SELECT * FROM objects WHERE type = $1 ORDER BY key`;
+
+    // Keyset pagination rather than LIMIT/OFFSET. OFFSET makes the server walk and
+    // discard every row before the window, so exporting N rows in batches of B costs
+    // O(N^2 / B) row visits; at planet scale the last batches dominate the whole export.
+    // Seeking on the already-ordered key visits each row once.
+    const firstPage = `SELECT * FROM objects WHERE type = $1 ORDER BY key LIMIT $2`;
+    const nextPage = `SELECT * FROM objects WHERE type = $1 AND key > $3 ORDER BY key LIMIT $2`;
 
     return {
       async *[Symbol.asyncIterator]() {
-        let offset = 0;
-        while (true) {
+        let lastKey: string | null = null;
+        for (;;) {
           const client = await pool.connect();
-          let rows;
+          let rows: any[];
           try {
-            const result = await client.query(`${query} LIMIT $2 OFFSET $3`, [
-              type,
-              batchSize,
-              offset,
-            ]);
+            const params: (string | number)[] =
+              lastKey === null ? [type, batchSize] : [type, batchSize, lastKey];
+            const result = await client.query<any>(
+              lastKey === null ? firstPage : nextPage,
+              params,
+            );
             rows = result.rows;
           } finally {
             client.release();
@@ -960,7 +1133,7 @@ export class PostgreSQLClusteringDatabase implements ClusteringDatabase {
           if (rows.length < batchSize) {
             break;
           }
-          offset += rows.length;
+          lastKey = rows[rows.length - 1].key;
         }
       },
     };
