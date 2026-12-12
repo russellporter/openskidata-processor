@@ -431,7 +431,6 @@ fn run_properties_full(
         websites: tags.websites,
         wikidata_id: tags.wikidata_id,
         places: Vec::new(),
-        snow_cover_history: None,
         viewport_hint: hint,
     }
 }

@@ -69,11 +69,11 @@ fn a_cell_is_asked_once_whether_by_this_instance_or_a_later_one() {
 fn a_cached_response_older_than_the_time_to_live_is_asked_for_again() {
     let server = Server::start(Duration::ZERO, |_, _| (200, VIENNA.into()));
     let cache = CacheStore::open_in_memory().unwrap();
-    let make = || HttpGeocoder::new(config(&server, ServerType::Photon, 50), &cache);
+    let make = || HttpGeocoder::new(config(&server, ServerType::Photon, 500), &cache);
     make().geocode([16.37, 48.21]).unwrap();
     make().geocode([16.37, 48.21]).unwrap();
     assert_eq!(server.request_count(), 1, "still fresh");
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(600));
     make().geocode([16.37, 48.21]).unwrap();
     assert_eq!(server.request_count(), 2, "expired");
 }

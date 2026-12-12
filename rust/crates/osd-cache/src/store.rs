@@ -35,7 +35,6 @@ use std::sync::Mutex;
 pub enum CacheKind {
     GeocodingPhoton = 1,
     GeocodingGeocodeApi = 2,
-    SnowCover = 3,
 }
 
 /// A cached elevation: `None` is "looked up, no data"; the whole `Option` being `None` is
@@ -53,7 +52,6 @@ pub struct Counts {
     pub elevation: u64,
     pub geocoding_photon: u64,
     pub geocoding_geocode_api: u64,
-    pub snow_cover: u64,
 }
 
 const SCHEMA: &str = "
@@ -246,7 +244,6 @@ impl CacheStore {
             })? as u64,
             geocoding_photon: json(CacheKind::GeocodingPhoton)?,
             geocoding_geocode_api: json(CacheKind::GeocodingGeocodeApi)?,
-            snow_cover: json(CacheKind::SnowCover)?,
         })
     }
 }
@@ -336,7 +333,6 @@ mod tests {
             Some("{\"a\":1}")
         );
         assert_eq!(get(CacheKind::GeocodingGeocodeApi), None);
-        assert_eq!(get(CacheKind::SnowCover), None);
     }
 
     #[test]
@@ -360,16 +356,28 @@ mod tests {
     #[test]
     fn a_json_import_never_replaces_something_newer_either() {
         let store = CacheStore::open_in_memory().unwrap();
-        let key = "snow_cover:h12v04:1:2".to_owned();
+        let key = "u0yjjd".to_owned();
         store
-            .set_json_many(CacheKind::SnowCover, &[(key.clone(), "[1]".into())], 200)
+            .set_json_many(
+                CacheKind::GeocodingPhoton,
+                &[(key.clone(), "[1]".into())],
+                200,
+            )
             .unwrap();
         store
-            .import_json(CacheKind::SnowCover, &[(key.clone(), "[0]".into(), 100)])
+            .import_json(
+                CacheKind::GeocodingPhoton,
+                &[(key.clone(), "[0]".into(), 100)],
+            )
             .unwrap();
         let get = || {
             store
-                .get_json_many(CacheKind::SnowCover, std::slice::from_ref(&key), 300, 0)
+                .get_json_many(
+                    CacheKind::GeocodingPhoton,
+                    std::slice::from_ref(&key),
+                    300,
+                    0,
+                )
                 .unwrap()[0]
                 .clone()
         };
@@ -379,7 +387,10 @@ mod tests {
             "the newer stored entry stays"
         );
         store
-            .import_json(CacheKind::SnowCover, &[(key.clone(), "[2]".into(), 300)])
+            .import_json(
+                CacheKind::GeocodingPhoton,
+                &[(key.clone(), "[2]".into(), 300)],
+            )
             .unwrap();
         assert_eq!(
             get().as_deref(),

@@ -13,10 +13,11 @@
 //!
 //! Not reproduced: `ST_MakeValid`. Invalid polygons are used as given.
 
-use geo::{Intersects, Relate};
+use geo::{Geodesic, GeodesicArea, Intersects, Length, Orient, Relate, orient::Direction};
 use geo_types::{
     Coord, Geometry as GeoGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon,
 };
+use geos::Geom as _;
 use osd_osm::element::{Geometry, Position};
 
 const WGS84_A: f64 = 6_378_137.0;
@@ -286,6 +287,161 @@ pub fn covers(a: &Geometry, b: &Geometry) -> bool {
     covered_by(b, a)
 }
 
+fn geos_coord_seq(positions: &[Position]) -> Option<geos::CoordSeq> {
+    let mut seq = geos::CoordSeq::new(positions.len() as u32, geos::CoordType::XY).ok()?;
+    for (i, p) in positions.iter().enumerate() {
+        seq.set_x(i, p[0]).ok()?;
+        seq.set_y(i, p[1]).ok()?;
+    }
+    Some(seq)
+}
+
+fn geos_polygon(rings: &[Vec<Position>]) -> Option<geos::Geometry> {
+    let exterior = geos::Geometry::create_linear_ring(geos_coord_seq(&rings[0])?).ok()?;
+    let mut interiors = Vec::with_capacity(rings.len().saturating_sub(1));
+    for ring in &rings[1..] {
+        interiors.push(geos::Geometry::create_linear_ring(geos_coord_seq(ring)?).ok()?);
+    }
+    geos::Geometry::create_polygon(exterior, interiors).ok()
+}
+
+fn to_geos(geometry: &Geometry) -> Option<geos::Geometry> {
+    let raw = match geometry {
+        Geometry::Point(p) => geos::Geometry::create_point(geos_coord_seq(&[*p])?).ok()?,
+        Geometry::LineString(l) => geos::Geometry::create_line_string(geos_coord_seq(l)?).ok()?,
+        Geometry::MultiLineString(lines) => {
+            let parts: Option<Vec<_>> = lines
+                .iter()
+                .map(|l| geos::Geometry::create_line_string(geos_coord_seq(l)?).ok())
+                .collect();
+            geos::Geometry::create_multiline_string(parts?).ok()?
+        }
+        Geometry::Polygon(rings) => geos_polygon(rings)?,
+        Geometry::MultiPolygon(polygons) => {
+            let parts: Option<Vec<_>> = polygons.iter().map(|r| geos_polygon(r)).collect();
+            geos::Geometry::create_multipolygon(parts?).ok()?
+        }
+    };
+    // Match PostGIS `ST_MakeValid(geom, 'method=structure')` on load.
+    raw.make_valid().ok().or(Some(raw))
+}
+
+fn geos_ring_to_line_string(ring: &impl geos::Geom) -> Option<LineString<f64>> {
+    let seq = ring.get_coord_seq().ok()?;
+    let n = seq.size().ok()?;
+    let mut coords = Vec::with_capacity(n);
+    for i in 0..n {
+        coords.push(Coord {
+            x: seq.get_x(i).ok()?,
+            y: seq.get_y(i).ok()?,
+        });
+    }
+    Some(LineString::new(coords))
+}
+
+fn collect_geos_lines(g: &impl geos::Geom, out: &mut Vec<LineString<f64>>) {
+    match g.geometry_type() {
+        Ok(geos::GeometryTypes::LineString | geos::GeometryTypes::LinearRing) => {
+            if let Some(ls) = geos_ring_to_line_string(g) {
+                out.push(ls);
+            }
+        }
+        Ok(geos::GeometryTypes::MultiLineString | geos::GeometryTypes::GeometryCollection) => {
+            if let Ok(n) = g.get_num_geometries() {
+                for i in 0..n {
+                    if let Ok(part) = g.get_geometry_n(i) {
+                        collect_geos_lines(&part, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_geos_polygons(g: &impl geos::Geom, out: &mut Vec<Polygon<f64>>) {
+    match g.geometry_type() {
+        Ok(geos::GeometryTypes::Polygon) => {
+            if let Ok(ext) = g.get_exterior_ring()
+                && let Some(ext_ls) = geos_ring_to_line_string(&ext)
+            {
+                let mut ints = Vec::new();
+                if let Ok(n) = g.get_num_interior_rings() {
+                    for i in 0..n {
+                        if let Ok(ring) = g.get_interior_ring_n(i)
+                            && let Some(ls) = geos_ring_to_line_string(&ring)
+                        {
+                            ints.push(ls);
+                        }
+                    }
+                }
+                out.push(Polygon::new(ext_ls, ints));
+            }
+        }
+        Ok(geos::GeometryTypes::MultiPolygon | geos::GeometryTypes::GeometryCollection) => {
+            if let Ok(n) = g.get_num_geometries() {
+                for i in 0..n {
+                    if let Ok(part) = g.get_geometry_n(i) {
+                        collect_geos_polygons(&part, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The fraction of `object` that falls inside `area`, measured on the WGS84 ellipsoid in
+/// `object`'s own dimension (length for lines, area for polygons), matching PostGIS:
+///
+/// - 1D (`LineString` / `MultiLineString`): `ST_Length(ST_CollectionExtract(ST_Intersection(obj, area), 2)::geography) / ST_Length(ST_CollectionExtract(obj, 2)::geography)`
+/// - 2D (`Polygon` / `MultiPolygon`): `ST_Area(ST_CollectionExtract(ST_Intersection(obj, area), 3)::geography) / ST_Area(ST_CollectionExtract(obj, 3)::geography)`
+///
+/// Uses GEOS for `make_valid` and `intersection` so point-set deduplication (e.g. a
+/// self-overlapping linestring on a polygon edge) matches PostGIS identically.
+pub fn overlap_fraction(object: &Geometry, area: &Geometry) -> Option<f64> {
+    if matches!(object, Geometry::Point(_))
+        || !matches!(area, Geometry::Polygon(_) | Geometry::MultiPolygon(_))
+    {
+        return None;
+    }
+    let g_obj = to_geos(object)?;
+    let g_area = to_geos(area)?;
+    let g_inter = g_obj.intersection(&g_area).ok()?;
+
+    match object {
+        Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+            let mut obj_lines = Vec::new();
+            collect_geos_lines(&g_obj, &mut obj_lines);
+            let total = Geodesic.length(&MultiLineString::new(obj_lines));
+            if total <= 0.0 {
+                return None;
+            }
+            let mut inter_lines = Vec::new();
+            collect_geos_lines(&g_inter, &mut inter_lines);
+            let inside = Geodesic.length(&MultiLineString::new(inter_lines));
+            Some(inside / total)
+        }
+        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {
+            let mut obj_polys = Vec::new();
+            collect_geos_polygons(&g_obj, &mut obj_polys);
+            let total = MultiPolygon::new(obj_polys)
+                .orient(Direction::Default)
+                .geodesic_area_unsigned();
+            if total <= 0.0 {
+                return None;
+            }
+            let mut inter_polys = Vec::new();
+            collect_geos_polygons(&g_inter, &mut inter_polys);
+            let inside = MultiPolygon::new(inter_polys)
+                .orient(Direction::Default)
+                .geodesic_area_unsigned();
+            Some(inside / total)
+        }
+        Geometry::Point(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +500,31 @@ mod tests {
         assert!(!covered_by(&across, &square));
         assert!(intersects(&across, &square));
         assert!(covers(&square, &inside));
+    }
+
+    #[test]
+    fn overlap_fraction_lines_and_polygons() {
+        let area = Geometry::Polygon(vec![vec![
+            [10.0, 47.0],
+            [10.1, 47.0],
+            [10.1, 47.1],
+            [10.0, 47.1],
+            [10.0, 47.0],
+        ]]);
+        // Line runs from 10.0 to 10.2 at lat 47.05: half inside [10.0, 10.1].
+        let half_line = Geometry::LineString(vec![[10.0, 47.05], [10.2, 47.05]]);
+        let f_line = overlap_fraction(&half_line, &area).unwrap();
+        assert!((f_line - 0.5).abs() < 1e-3, "line fraction: {f_line}");
+
+        // Polygon covers [10.02, 10.12] x [47.0, 47.1]: 80% inside [10.0, 10.1].
+        let partial_poly = Geometry::Polygon(vec![vec![
+            [10.02, 47.0],
+            [10.12, 47.0],
+            [10.12, 47.1],
+            [10.02, 47.1],
+            [10.02, 47.0],
+        ]]);
+        let f_poly = overlap_fraction(&partial_poly, &area).unwrap();
+        assert!((f_poly - 0.8).abs() < 1e-3, "polygon fraction: {f_poly}");
     }
 }

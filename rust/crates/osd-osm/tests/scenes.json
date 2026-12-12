@@ -1076,13 +1076,24 @@
             }
           },
           "geometry": {
-            "type": "LineString",
+            "type": "MultiLineString",
             "coordinates": [
-              [4, 0],
-              [3, 0],
-              [2, 0],
-              [1, 0],
-              [0, 0]
+              [
+                [0, 0],
+                [1, 0]
+              ],
+              [
+                [2, 0],
+                [1, 0]
+              ],
+              [
+                [2, 0],
+                [3, 0]
+              ],
+              [
+                [4, 0],
+                [3, 0]
+              ]
             ]
           }
         },
@@ -1224,12 +1235,12 @@
             "type": "MultiLineString",
             "coordinates": [
               [
-                [5, 5],
-                [6, 5]
-              ],
-              [
                 [0, 0],
                 [1, 0]
+              ],
+              [
+                [5, 5],
+                [6, 5]
               ]
             ]
           }
@@ -1424,21 +1435,6 @@
               [0, 0],
               [1, 0]
             ]
-          }
-        },
-        {
-          "type": "Feature",
-          "id": "relation/22",
-          "properties": {
-            "type": "relation",
-            "id": 22,
-            "tags": {
-              "type": "route"
-            }
-          },
-          "geometry": {
-            "type": "LineString",
-            "coordinates": []
           }
         },
         {

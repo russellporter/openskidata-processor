@@ -32,7 +32,6 @@ pub struct MigrationReport {
     /// Rows read from each source table.
     pub elevation_rows: u64,
     pub geocoding_rows: u64,
-    pub snow_cover_rows: u64,
     /// Rows not carried across because their key is not a 10-character geohash.
     pub skipped_rows: u64,
     /// Tables that do not exist in the source.
@@ -41,7 +40,7 @@ pub struct MigrationReport {
 
 impl MigrationReport {
     pub fn total_rows(&self) -> u64 {
-        self.elevation_rows + self.geocoding_rows + self.snow_cover_rows
+        self.elevation_rows + self.geocoding_rows
     }
 }
 
@@ -122,7 +121,6 @@ pub async fn migrate_from_postgres(
             "geocoding_geocode_api_cache",
             CacheKind::GeocodingGeocodeApi,
         ),
-        ("snow_cover_cache", CacheKind::SnowCover),
     ] {
         let table = format!("{table_prefix}{name}");
         if !table_exists(&client, &table).await? {
@@ -148,10 +146,7 @@ pub async fn migrate_from_postgres(
             }
         }
         store.import_json(kind, &batch)?;
-        match kind {
-            CacheKind::SnowCover => report.snow_cover_rows += read,
-            _ => report.geocoding_rows += read,
-        }
+        report.geocoding_rows += read;
     }
     Ok(report)
 }

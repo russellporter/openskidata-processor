@@ -86,31 +86,11 @@ then `tile-join`). On 500 resorts the Rust and TypeScript pipelines' tile sets d
 identical tiles: 3,491 tiles, 32,242 features, no differences (compared with a real MVT decoder;
 the bytes differ because the mapboxgl GeoJSON lists properties in a different key order).
 
-**Snow cover (reading the archive).** `ENABLE_SNOW_COVER=1` adds each run's `snowCoverHistory` and
-each ski area's `statistics.snowCover` (overall and per activity) from the weekly VIIRS data in the
-cache store, whose `snow_cover` entries `openskidata migrate-cache` carries across from Postgres.
-Compared with the TypeScript: turf's `booleanIntersects` (including the sweepline and
-point-in-polygon it is built on, 17,000 cases on random and grid-aligned inputs), the VIIRS
-pixels covered by 740 random geometries (10,862 pixels, identical), the history maths (600 week
-conversions, 406 archives) and the whole of `prepare` on 24 resorts over a seeded archive.
-The comparison found one thing worth knowing: date-fns's `subDays` is `setDate(getDate() - n)`,
-which truncates the sum, so a fractional cloud persistence rounds the other way from truncating it
-first. A pixel is tested only against the segments that reach it (upstream tests every segment
-for every pixel in the geometry's bounding box), which cannot change the answer.
-Fetching new data is the Python in `snow-cover/`, repaired: it imported two modules that do not
-exist (`sqlite_cache`, `cache_manager`), and wrote to a file the processor did not read. It now
-writes the processor's own cache file (`snow-cover/src/sqlite_cache.py` shares the table
-definitions in `osd-cache`, and a test runs it against the Rust reader), takes the pixels to fetch
-from the processor (`--pixels-json`, the same extraction that later reads them back; upstream's
-Python extracted them itself with shapely and could disagree at the margins), can list the pixels
-it already holds for `--fill-cache`, and its tests run in CI. `SNOW_COVER_FETCH_POLICY` is `full`
-(fetch the runs' pixels), `incremental` (fill the weeks missing for pixels already held) or
-`none`. The download from NASA itself has not been run: it needs Earthdata credentials.
-
 **Not done.** PBF input (the Overpass `>>` and `way(r)` selections in `DownloadURLs.ts` cannot be
 checked offline, and the Overpass JSON that `OSM_INPUT_DIR` and the download provide is the
 production path), and the compact columnar store with streaming normalization described under
-Performance. The Postgres caches migrate with `openskidata migrate-cache`.
+Performance. Snow cover was intentionally dropped from the Rust port. The Postgres caches
+migrate with `openskidata migrate-cache`.
 
 ### Performance
 
@@ -190,8 +170,8 @@ depends on them. Each is pinned by a test and explained where it lives.
   makes them (upstream's, from an older SQLite, are an f32 ulp or two wider).
 - **`metadata.json`'s length totals need elevation.** `runLengthKm` and `liftLengthKm` sum the
   inclined length elevation produces; the collector takes it as an input (the oracle feeds it the
-  real `getRunElevationData` results). `prepare` passes each run's from its elevation profile; the
-  lift total stays `0` until the pipeline's geometry can carry elevations.
+  real `getRunElevationData` results). `prepare` passes each run's and lift's inclined length from
+  their elevation data when elevation is enabled.
 - **`sortPlaces` can depend on V8's sort.** Two names that are canonically equivalent but not the
   same string (`Zürich` composed and decomposed) make `localeCompare` return `0`, and `sortPlaces`
   stops there instead of comparing the next field, so its comparison is not transitive and the

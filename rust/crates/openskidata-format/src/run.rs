@@ -4,7 +4,7 @@ use crate::viewport_hint::ViewportHint;
 use crate::{
     FeatureType, RunColorName, RunColorValue, RunDifficulty, RunDifficultyConvention, RunGrooming,
     RunUse, Status, elevation_profile::ElevationProfile, place::Place, ski_area::SkiAreaSummary,
-    snow_cover::SnowCoverHistory, source::Source,
+    source::Source,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,10 +50,6 @@ pub struct RunProperties {
     #[serde(rename = "wikidataID")]
     pub wikidata_id: Option<String>,
     pub places: Vec<Place>,
-    /// Upstream marks this optional (`snowCoverHistory?`), so it must be omitted
-    /// entirely — not emitted as `null` — when absent.
-    #[serde(rename = "snowCoverHistory", skip_serializing_if = "Option::is_none")]
-    pub snow_cover_history: Option<SnowCoverHistory>,
     #[serde(rename = "viewportHint")]
     pub viewport_hint: ViewportHint,
 }

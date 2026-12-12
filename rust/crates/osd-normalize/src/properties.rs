@@ -234,6 +234,5 @@ pub fn merged_properties(all: &[&RunProperties]) -> RunProperties {
             .cloned(),
         places,
         viewport_hint: first.viewport_hint,
-        snow_cover_history: None,
     }
 }

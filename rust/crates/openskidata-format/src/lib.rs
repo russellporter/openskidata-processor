@@ -40,7 +40,6 @@ pub mod place;
 pub mod run;
 pub mod ski_area;
 pub mod slope_grading;
-pub mod snow_cover;
 pub mod source;
 pub mod spot;
 pub mod viewport_hint;

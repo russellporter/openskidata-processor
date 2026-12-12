@@ -77,7 +77,6 @@ async fn create_tables(client: &Client, prefix: &str) {
         ("elevation", "REAL"),
         ("geocoding_photon", "JSONB NOT NULL"),
         ("geocoding_geocode_api", "JSONB NOT NULL"),
-        ("snow_cover", "JSONB NOT NULL"),
     ] {
         client
             .batch_execute(&format!(
@@ -153,17 +152,6 @@ async fn the_caches_are_carried_across_and_accounted_for() {
         )
         .await
         .unwrap();
-    client
-        .execute(
-            "INSERT INTO p_snow_cover_cache (key, value, timestamp) VALUES
-             ('snow_cover:h12v04:100:200', '[{\"year\": 2023, \"data\": [[1, 2], [3, 4]]}]', 4000),
-             ('snow_cover:h12v04:100:201', '[]', 4001),
-             ('snow_cover:h12v05:0:0', '[{\"year\": 2024, \"data\": []}]', 4002),
-             ('snow_cover:h12v05:1:0', '[]', 4003)",
-            &[],
-        )
-        .await
-        .unwrap();
 
     let store = CacheStore::open_in_memory().unwrap();
     let report = migrate_from_postgres(&scratch.url(), "p_", &store)
@@ -173,15 +161,13 @@ async fn the_caches_are_carried_across_and_accounted_for() {
     assert_eq!(report.elevation_rows, 9, "every source row is counted");
     assert_eq!(report.skipped_rows, 4);
     assert_eq!(report.geocoding_rows, 5);
-    assert_eq!(report.snow_cover_rows, 4);
     assert!(report.missing_tables.is_empty());
-    assert_eq!(report.total_rows(), 18);
+    assert_eq!(report.total_rows(), 14);
 
     let counts = store.counts().unwrap();
     assert_eq!(counts.elevation, 5);
     assert_eq!(counts.geocoding_photon, 3);
     assert_eq!(counts.geocoding_geocode_api, 2);
-    assert_eq!(counts.snow_cover, 4);
 
     // Each elevation is found under the cell of a coordinate in it, with its value and timestamp.
     let keys: Vec<u64> = elevations
@@ -218,18 +204,6 @@ async fn the_caches_are_carried_across_and_accounted_for() {
         let stored: Value = serde_json::from_str(&stored.expect("migrated")).unwrap();
         assert_eq!(&stored, expected);
     }
-    let snow = store
-        .get_json_many(
-            CacheKind::SnowCover,
-            &["snow_cover:h12v04:100:200".to_owned()],
-            4000,
-            0,
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(snow[0].as_ref().unwrap()).unwrap(),
-        json!([{"year": 2023, "data": [[1, 2], [3, 4]]}])
-    );
     // The two geocoders' caches do not mix: the same key holds different values.
     let api = store
         .get_json_many(
@@ -282,7 +256,6 @@ async fn tables_that_do_not_exist_are_reported_not_fatal() {
             "elevation_cache",
             "geocoding_photon_cache",
             "geocoding_geocode_api_cache",
-            "snow_cover_cache"
         ]
     );
     scratch.drop().await;

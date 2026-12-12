@@ -24,7 +24,7 @@
 use crate::element::{
     Element, Feature, Geometry, Member, MemberType, Node, OsmType, Position, Relation, Tags, Way,
 };
-use crate::geometry::{join_ways, point_in_polygon, rewind_polygon};
+use crate::geometry::{join_directed_ways, join_ways, point_in_polygon, rewind_polygon};
 use crate::node_store::NodeStore;
 use crate::polygon_features::is_polygon_feature;
 use std::collections::HashMap;
@@ -249,7 +249,7 @@ impl Converter {
             .map(|member| member.nodes)
             .collect();
 
-        let mut lines: Vec<Vec<Position>> = join_ways(&ways)
+        let mut lines: Vec<Vec<Position>> = join_directed_ways(&ways)
             .iter()
             .map(|line| self.positions(line))
             .collect();

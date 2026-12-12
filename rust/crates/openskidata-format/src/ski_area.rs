@@ -1,6 +1,5 @@
 //! Replaces: `openskidata-format/dist/SkiArea.{d.ts,js}`.
 
-use crate::snow_cover::SnowCoverHistory;
 use crate::{
     FeatureType, LiftType, RunDifficulty, RunDifficultyConvention, SkiAreaActivity, Status,
     place::Place, source::Source, spot::FeatureTag, viewport_hint::ViewportHint,
@@ -79,15 +78,6 @@ pub struct SkiAreaStatistics {
     pub min_elevation: Option<f64>,
     #[serde(rename = "maxElevation", skip_serializing_if = "Option::is_none")]
     pub max_elevation: Option<f64>,
-    #[serde(rename = "snowCover", skip_serializing_if = "Option::is_none")]
-    pub snow_cover: Option<SkiAreaSnowCoverStatistics>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SkiAreaSnowCoverStatistics {
-    pub overall: SnowCoverHistory,
-    #[serde(rename = "byActivity")]
-    pub by_activity: BTreeMap<ActivityKey, SnowCoverHistory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

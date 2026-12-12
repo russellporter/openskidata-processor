@@ -16,7 +16,7 @@ repository = "https://github.com/russellporter/openskidata-processor"
 geo = "0.33.1"
 geo-types = { version = "0.7.20", features = ["serde"] }
 rstar = "0.13.0"
-geos = "11.3.1"
+geos = { version = "11.3.1", features = ["v3_10_0"] }
 # parallelism + async
 rayon = "1.12.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "sync", "time"] }

@@ -36,8 +36,6 @@ use openskidata_format::{
 use osd_enrich::elevation::{ElevationLoader, geometry_elevations};
 use osd_enrich::geocode::{Geocoder, geocode_geometry};
 use osd_enrich::places::{sort_places, unique_places};
-use osd_enrich::snow::{SnowCoverSource, SnowRun, ski_area_snow_cover};
-use osd_enrich::viirs::{ViirsPixel, geometry_pixels};
 use osd_osm::element::{Geometry, Position};
 use rstar::{AABB, RTree, RTreeObject};
 use sha1::{Digest, Sha1};
@@ -127,8 +125,6 @@ enum Payload {
         difficulty: Option<RunDifficulty>,
         snowmaking: Option<bool>,
         snowfarming: Option<bool>,
-        /// The VIIRS pixels the run covers; empty unless snow cover is enabled.
-        viirs_pixels: Vec<ViirsPixel>,
     },
     Lift {
         properties: LiftProperties,
@@ -157,9 +153,9 @@ struct Obj {
     /// twice in the statistics, as upstream's does.
     activities: Vec<SkiAreaActivity>,
     is_in_ski_area_polygon: bool,
-    /// Recorded for completeness; upstream stores it but nothing in the pipeline reads it.
-    #[allow(dead_code)]
     is_in_ski_area_site: bool,
+    only_in_ski_area_polygon: bool,
+    is_partial_ski_area_match: bool,
     site_ski_areas: Vec<String>,
     is_basis_for_new_ski_area: bool,
     payload: Payload,
@@ -191,6 +187,10 @@ impl Obj {
             Payload::Lift { properties, .. } => properties.status != Status::Operating,
             _ => false,
         }
+    }
+
+    fn is_only_in_ski_area_polygon_run(&self) -> bool {
+        self.kind() == FeatureType::Run && self.only_in_ski_area_polygon
     }
 
     fn ski_area_properties(&self) -> &SkiAreaProperties {
@@ -234,6 +234,7 @@ struct Context {
     search_polygon: Option<Geometry>,
     is_fixed_search_area: bool,
     exclude_assigned: bool,
+    exclude_partial_ski_area_matches: bool,
     buffer_km: Option<f64>,
 }
 
@@ -255,11 +256,12 @@ pub struct Engine {
 // Loading (prepareSkiArea, prepareLift, prepareRun, prepareSpot)
 // --------------------------------------------------------------------------------------
 
-fn run_activities(properties: &RunProperties, is_in_site: bool) -> Vec<SkiAreaActivity> {
-    if !is_in_site
-        && properties.grooming == Some(RunGrooming::Backcountry)
-        && properties.patrolled != Some(true)
-    {
+fn run_activities(
+    properties: &RunProperties,
+    is_unpatrolled_backcountry: bool,
+    only_in_ski_area_polygon: bool,
+) -> Vec<SkiAreaActivity> {
+    if is_unpatrolled_backcountry && !only_in_ski_area_polygon {
         return Vec::new();
     }
     properties
@@ -315,6 +317,8 @@ impl Engine {
                 activities: area.properties.summary.activities.clone(),
                 is_in_ski_area_polygon: false,
                 is_in_ski_area_site: false,
+                only_in_ski_area_polygon: false,
+                is_partial_ski_area_match: false,
                 site_ski_areas: Vec::new(),
                 is_basis_for_new_ski_area: false,
                 payload: Payload::SkiArea {
@@ -341,6 +345,8 @@ impl Engine {
                 activities: vec![SkiAreaActivity::Downhill],
                 is_in_ski_area_polygon: false,
                 is_in_ski_area_site: !lift.site_ski_areas.is_empty(),
+                only_in_ski_area_polygon: false,
+                is_partial_ski_area_match: false,
                 site_ski_areas: lift.site_ski_areas,
                 is_basis_for_new_ski_area: false,
                 payload: Payload::Lift {
@@ -353,16 +359,25 @@ impl Engine {
 
         for run in input.runs {
             let is_in_site = !run.site_ski_areas.is_empty();
-            let activities = run_activities(&run.properties, is_in_site);
+            let is_unpatrolled_backcountry = !is_in_site
+                && run.properties.grooming == Some(RunGrooming::Backcountry)
+                && run.properties.patrolled != Some(true);
+            let only_in_ski_area_polygon =
+                is_unpatrolled_backcountry && run.properties.patrolled != Some(false);
+            let activities = run_activities(
+                &run.properties,
+                is_unpatrolled_backcountry,
+                only_in_ski_area_polygon,
+            );
             let properties = run.properties;
             let is_basis = (properties.uses.contains(&RunUse::Downhill)
                 || properties.uses.contains(&RunUse::Nordic))
                 && activities.iter().any(|a| is_ski_area_activity(*a))
-                && run.site_ski_areas.is_empty();
+                && run.site_ski_areas.is_empty()
+                && !only_in_ski_area_polygon;
             let mut stored = properties.clone();
             stored.ski_areas = Vec::new();
             stored.places = Vec::new();
-            stored.snow_cover_history = None;
             engine.insert(Obj {
                 key: properties.id.clone(),
                 alive: true,
@@ -372,6 +387,8 @@ impl Engine {
                 activities,
                 is_in_ski_area_polygon: false,
                 is_in_ski_area_site: is_in_site,
+                only_in_ski_area_polygon,
+                is_partial_ski_area_match: false,
                 site_ski_areas: run.site_ski_areas,
                 is_basis_for_new_ski_area: is_basis,
                 payload: Payload::Run {
@@ -379,7 +396,6 @@ impl Engine {
                     snowmaking: properties.snowmaking,
                     snowfarming: properties.snowfarming,
                     properties: stored,
-                    viirs_pixels: Vec::new(),
                 },
             });
         }
@@ -395,6 +411,8 @@ impl Engine {
                 activities,
                 is_in_ski_area_polygon: false,
                 is_in_ski_area_site: !spot.site_ski_areas.is_empty(),
+                only_in_ski_area_polygon: false,
+                is_partial_ski_area_match: false,
                 site_ski_areas: spot.site_ski_areas,
                 is_basis_for_new_ski_area: false,
                 payload: Payload::Spot {
@@ -569,10 +587,18 @@ impl Engine {
                 {
                     return false;
                 }
+                if (ctx.search_type != SearchType::Contains || ctx.buffer_km.is_some())
+                    && o.only_in_ski_area_polygon
+                {
+                    return false;
+                }
                 if o.ski_areas.contains(&ctx.id) {
                     return false;
                 }
                 if ctx.exclude_assigned && !o.ski_areas.is_empty() {
+                    return false;
+                }
+                if ctx.exclude_partial_ski_area_matches && o.is_partial_ski_area_match {
                     return false;
                 }
                 true
@@ -620,7 +646,14 @@ impl Engine {
     /// members, or its own geometry when it has none. A union's distance to anything is the
     /// minimum over its parts, so the parts stand in for the union.
     fn derived_sources(&self, ski_area: usize) -> Vec<Geometry> {
-        let members = self.members_of(&self.objects[ski_area].key);
+        let members: Vec<usize> = self
+            .members_of(&self.objects[ski_area].key)
+            .into_iter()
+            .filter(|&m| {
+                let o = &self.objects[m];
+                !o.only_in_ski_area_polygon && !o.is_partial_ski_area_match
+            })
+            .collect();
         if members.is_empty() {
             vec![self.objects[ski_area].geometry.clone()]
         } else {
@@ -670,6 +703,7 @@ impl Engine {
         } else {
             let buffered = Context {
                 buffer_km: Some(MAX_DISTANCE_KM),
+                exclude_partial_ski_area_matches: true,
                 ..object_ctx.clone()
             };
             let sources: Vec<Geometry> = if o.is_ski_area() {
@@ -716,7 +750,7 @@ impl Engine {
         let mut found = HashSet::new();
         for &m in members {
             let o = &self.objects[m];
-            if o.kind() == FeatureType::Run {
+            if o.kind() == FeatureType::Run && !o.is_only_in_ski_area_polygon_run() {
                 for &a in &o.activities {
                     if is_ski_area_activity(a) {
                         found.insert(a);
@@ -822,6 +856,70 @@ impl Engine {
         }
     }
 
+    /// `assignObjectsByPartialSkiAreaOverlap`: unclaimed runs and lifts that partially
+    /// overlap one or more OSM polygon ski areas join the unique ski area covering the
+    /// largest fraction of their length/area, provided that fraction is at least 0.5.
+    fn assign_objects_by_partial_ski_area_overlap(&mut self) {
+        let mut matches_by_obj: HashMap<usize, Vec<(String, f64)>> = HashMap::new();
+
+        for area_idx in self.ski_areas(true, Some(SourceType::Openstreetmap)) {
+            let area = &self.objects[area_idx];
+            let envelope = aabb(spatial::bbox(&area.geometry));
+            for entry in self.tree.locate_in_envelope_intersecting(envelope) {
+                let obj_idx = entry.index;
+                let obj = &self.objects[obj_idx];
+                if !obj.alive
+                    || !matches!(obj.kind(), FeatureType::Run | FeatureType::Lift)
+                    || obj.only_in_ski_area_polygon
+                    || obj.is_in_ski_area_site
+                    || !obj.ski_areas.is_empty()
+                    || obj.activities.is_empty()
+                {
+                    continue;
+                }
+                if !area.activities.is_empty()
+                    && !obj.activities.iter().any(|a| area.activities.contains(a))
+                {
+                    continue;
+                }
+                if !spatial::intersects(&obj.geometry, &area.geometry)
+                    || spatial::covered_by(&obj.geometry, &area.geometry)
+                {
+                    continue;
+                }
+                if let Some(fraction) = spatial::overlap_fraction(&obj.geometry, &area.geometry)
+                    && fraction >= 0.5
+                {
+                    matches_by_obj
+                        .entry(obj_idx)
+                        .or_default()
+                        .push((area.key.clone(), fraction));
+                }
+            }
+        }
+
+        let mut winners: Vec<(usize, String)> = Vec::new();
+        for (obj_idx, mut candidates) in matches_by_obj {
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let is_strict_winner = candidates.len() == 1 || candidates[0].1 != candidates[1].1;
+            if is_strict_winner {
+                winners.push((obj_idx, candidates.swap_remove(0).0));
+            }
+        }
+        winners.sort_by(|a, b| self.objects[a.0].key.cmp(&self.objects[b.0].key));
+
+        for (obj_idx, area_key) in winners {
+            let o = &mut self.objects[obj_idx];
+            if !o.ski_areas.is_empty() {
+                continue;
+            }
+            o.ski_areas.push(area_key.clone());
+            o.is_basis_for_new_ski_area = false;
+            o.is_partial_ski_area_match = true;
+            self.members.entry(area_key).or_default().push(obj_idx);
+        }
+    }
+
     fn process_ski_area_for_object_assignment(
         &mut self,
         ski_area: usize,
@@ -848,6 +946,7 @@ impl Engine {
                 search_polygon: Some(geometry),
                 is_fixed_search_area: true,
                 exclude_assigned: options.only_if_not_already_assigned,
+                exclude_partial_ski_area_matches: false,
                 buffer_km: None,
             }
         } else {
@@ -858,6 +957,7 @@ impl Engine {
                 search_polygon: None,
                 is_fixed_search_area: false,
                 exclude_assigned: options.only_if_not_already_assigned,
+                exclude_partial_ski_area_matches: false,
                 buffer_km: None,
             }
         };
@@ -865,8 +965,17 @@ impl Engine {
         let mut visited = HashSet::from([ski_area]);
         let members = self.visit_object(&ctx, ski_area, &mut visited);
 
+        // Runs that only join a containing polygon never decide whether it is kept.
+        let objects_deciding_removal: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&m| !self.objects[m].is_only_in_ski_area_polygon_run())
+            .collect();
+
         let no_objects = options.remove_if_no_objects_found
-            && !members.iter().any(|&m| !self.objects[m].is_ski_area());
+            && !objects_deciding_removal
+                .iter()
+                .any(|&m| !self.objects[m].is_ski_area());
         if no_objects {
             let geometry = self.objects[ski_area].geometry.clone();
             let nearby = self.find_nearby_ski_areas(
@@ -880,7 +989,7 @@ impl Engine {
             }
         }
 
-        let lifts_and_runs: Vec<usize> = members
+        let lifts_and_runs: Vec<usize> = objects_deciding_removal
             .iter()
             .copied()
             .filter(|&m| matches!(self.objects[m].kind(), FeatureType::Lift | FeatureType::Run))
@@ -959,6 +1068,7 @@ impl Engine {
             search_polygon: None,
             is_fixed_search_area: true,
             exclude_assigned: false,
+            exclude_partial_ski_area_matches: true,
             buffer_km: Some(MAX_SKI_AREA_MERGE_DISTANCE_KM),
         };
         let nearby = self.find_nearby(&[&o.geometry], &ctx, &mut HashSet::new());
@@ -1137,6 +1247,7 @@ impl Engine {
             search_polygon: None,
             is_fixed_search_area: false,
             exclude_assigned: false,
+            exclude_partial_ski_area_matches: false,
             buffer_km: None,
         };
         let mut visited = HashSet::from([run]);
@@ -1206,6 +1317,8 @@ impl Engine {
             activities,
             is_in_ski_area_polygon: false,
             is_in_ski_area_site: false,
+            only_in_ski_area_polygon: false,
+            is_partial_ski_area_match: false,
             site_ski_areas: Vec::new(),
             is_basis_for_new_ski_area: false,
             payload: Payload::SkiArea {
@@ -1315,6 +1428,7 @@ impl Engine {
             search_polygon: None,
             is_fixed_search_area: true,
             exclude_assigned: false,
+            exclude_partial_ski_area_matches: false,
             buffer_km: Some(threshold_km),
         };
         let Geometry::Point(station_point) = s.geometry else {
@@ -1355,11 +1469,7 @@ impl Engine {
     }
 
     /// `augmentSkiAreasBasedOnAssignedLiftsAndRuns`.
-    fn augment_ski_areas(
-        &mut self,
-        geocoder: Option<&dyn Geocoder>,
-        snow_cover: Option<&dyn SnowCoverSource>,
-    ) {
+    fn augment_ski_areas(&mut self, geocoder: Option<&dyn Geocoder>) {
         for ski_area in self.ski_areas(false, None) {
             let id = self.objects[ski_area].key.clone();
             let members = self.members_of(&id);
@@ -1388,7 +1498,7 @@ impl Engine {
                     .collect()
             };
 
-            let mut statistics = stats::ski_area_statistics(
+            let statistics = stats::ski_area_statistics(
                 &describing
                     .iter()
                     .map(|&m| stats::Member {
@@ -1439,20 +1549,6 @@ impl Engine {
                     .collect()
             };
             let viewport_hint = hint_for(&hint_geometries);
-
-            if let Some(snow_cover) = snow_cover {
-                let runs: Vec<SnowRun<'_>> = describing
-                    .iter()
-                    .filter_map(|&m| match &self.objects[m].payload {
-                        Payload::Run { viirs_pixels, .. } => Some(SnowRun {
-                            pixels: viirs_pixels,
-                            activities: &self.objects[m].activities,
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                statistics.snow_cover = ski_area_snow_cover(&runs, snow_cover);
-            }
 
             let mut updated = properties;
             updated.summary.activities = activities.clone();
@@ -1521,11 +1617,6 @@ impl Engine {
             tracing::info!("{label}: {:?}{}", started.elapsed(), memory_note());
             result
         }
-        if enrichment.snow_cover.is_some() {
-            step("find the VIIRS pixels of runs", || {
-                self.compute_viirs_pixels()
-            });
-        }
         step("assign activities and geometry from members", || {
             self.assign_activities_and_geometry_from_members()
         });
@@ -1538,6 +1629,10 @@ impl Engine {
                 only_if_not_already_assigned: false,
             })
         });
+        step(
+            "assign unclaimed lifts and runs by partial ski area overlap",
+            || self.assign_objects_by_partial_ski_area_overlap(),
+        );
         step("assign nearby objects to OSM ski areas", || {
             self.assign_objects_to_ski_areas(&AssignOptions {
                 source: SourceType::Openstreetmap,
@@ -1568,63 +1663,10 @@ impl Engine {
         step("associate lift stations", || {
             self.associate_lift_stations(enrichment.elevation)
         });
-        step("augment ski areas", || {
-            self.augment_ski_areas(geocoder, enrichment.snow_cover)
-        });
+        step("augment ski areas", || self.augment_ski_areas(geocoder));
         step("remove ski areas without a geometry", || {
             self.remove_ski_areas_without_geometry()
         });
-        if let Some(snow_cover) = enrichment.snow_cover {
-            step("snow cover history of runs", || {
-                self.attach_run_snow_cover(snow_cover)
-            });
-        }
-    }
-
-    /// `prepareRun`'s `viirsPixels`, for every run.
-    fn compute_viirs_pixels(&mut self) {
-        use rayon::prelude::*;
-        let runs: Vec<usize> = (0..self.objects.len())
-            .filter(|&i| matches!(self.objects[i].payload, Payload::Run { .. }))
-            .collect();
-        let pixels: Vec<(usize, Vec<ViirsPixel>)> = runs
-            .par_iter()
-            .map(|&i| (i, geometry_pixels(&self.objects[i].geometry)))
-            .collect();
-        for (i, found) in pixels {
-            if let Payload::Run { viirs_pixels, .. } = &mut self.objects[i].payload {
-                *viirs_pixels = found;
-            }
-        }
-    }
-
-    /// `exportRunsGeoJSON`'s `snowCoverHistory`: set for runs whose pixels have any history. A
-    /// failed lookup is logged and leaves the run without one.
-    fn attach_run_snow_cover(&mut self, snow_cover: &dyn SnowCoverSource) {
-        for i in 0..self.objects.len() {
-            if !self.objects[i].alive {
-                continue;
-            }
-            let key = self.objects[i].key.clone();
-            let Payload::Run {
-                viirs_pixels,
-                properties,
-                ..
-            } = &mut self.objects[i].payload
-            else {
-                continue;
-            };
-            if viirs_pixels.is_empty() {
-                continue;
-            }
-            match snow_cover.history(viirs_pixels) {
-                Ok(history) if !history.is_empty() => properties.snow_cover_history = Some(history),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!("Failed to generate snow cover history for run {key}: {error}")
-                }
-            }
-        }
     }
 
     /// `geocodeAllObjects`: the places along every run, lift and spot. An object whose lookup
@@ -1975,9 +2017,6 @@ pub struct Enrichment<'a> {
     pub geocoder: Option<&'a dyn Geocoder>,
     /// Elevations for lift stations once they are snapped onto their lifts.
     pub elevation: Option<&'a ElevationLoader<'a>>,
-    /// Snow cover histories for runs and the statistics of ski areas. Giving one is what
-    /// `SnowCoverConfig` being set is upstream: each run's VIIRS pixels are worked out too.
-    pub snow_cover: Option<&'a dyn SnowCoverSource>,
 }
 
 /// Runs the whole stage on typed input, without geocoding or elevation.

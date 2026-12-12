@@ -111,7 +111,6 @@ pub fn ski_area_statistics(members: &[Member<'_>]) -> SkiAreaStatistics {
         lifts,
         min_elevation: truthy(min),
         max_elevation: truthy(max),
-        snow_cover: None,
     }
 }
 

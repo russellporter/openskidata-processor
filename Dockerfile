@@ -63,7 +63,7 @@ ENV RUST_VERSION=1.97.0
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal \
         --default-toolchain ${RUST_VERSION} \
-        --component rustfmt clippy \
+        --component rustfmt --component clippy \
     && chmod -R a+w ${RUSTUP_HOME} ${CARGO_HOME} \
     && rustc --version && cargo --version
 
@@ -74,29 +74,55 @@ RUN chmod +x /usr/local/bin/init-postgres.sh
 # Install dependencies on startup and run both TypeScript watch mode and PostgreSQL
 CMD ["sh", "-c", "npm install && npm run dev:all"]
 
-# Production stage
-FROM base AS production
+# Build the Rust processor binary
+FROM debian:trixie-slim AS rust-builder
 
-# Set production environment
-ENV NODE_ENV=production
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    RUST_VERSION=1.97.0
 
-# Create data directory and copy scripts first (rarely change)
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    libgeos-dev \
+    libsqlite3-dev \
+    pkg-config
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain ${RUST_VERSION}
+
+WORKDIR /app/rust
+COPY rust/ .
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/app/rust/target,sharing=locked \
+    cargo build --release -p osd-cli \
+    && cp target/release/openskidata /usr/local/bin/openskidata
+
+# Production stage: Rust binary + Tippecanoe only (no Node, PostgreSQL, or Python)
+FROM debian:trixie-slim AS production
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libgeos-c1t64 \
+    libsqlite3-0 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tippecanoe-builder /usr/local/bin/tippecanoe /usr/local/bin/tippecanoe
+COPY --from=tippecanoe-builder /usr/local/bin/tile-join /usr/local/bin/tile-join
+COPY --from=rust-builder /usr/local/bin/openskidata /usr/local/bin/openskidata
+
+WORKDIR /app
 RUN mkdir -p data
-COPY scripts/init-postgres.sh /usr/local/bin/init-postgres.sh
-RUN chmod +x /usr/local/bin/init-postgres.sh
+COPY run.sh /app/run.sh
+RUN chmod +x /app/run.sh
 
-# Copy package files and install dependencies (cache when package.json unchanged)
-COPY package.json package-lock.json ./
-# Install dev dependencies as well in order to build the application
-RUN --mount=type=cache,target=/root/.npm \
-    npm --production=false ci
-
-# Copy application source and build (only invalidated when source changes)
-COPY . .
-RUN npm run build
-
-# Clean up dev dependencies after build
-RUN npm prune --omit=dev
-
-# Initialize PostgreSQL as main process
-CMD ["sh", "-c", "exec /usr/local/bin/init-postgres.sh"]
+CMD ["openskidata", "run"]

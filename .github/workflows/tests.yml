@@ -131,15 +131,6 @@ jobs:
       - name: Check the turf intersects vectors are in sync
         run: docker compose exec -T app node rust/codegen/generate-intersects-vectors.mjs --check
 
-      - name: Check the VIIRS pixel vectors are in sync
-        run: docker compose exec -T app node rust/codegen/generate-viirs-vectors.mjs --check
-
-      - name: Check the snow cover history vectors are in sync
-        run: docker compose exec -T app node rust/codegen/generate-snow-vectors.mjs --check
-
-      - name: Check the snow cover scenes are in sync
-        run: docker compose exec -T app node rust/codegen/generate-snow-scenes.mjs --check
-
       - name: Check the terrain tile vectors are in sync
         run: docker compose exec -T app node rust/codegen/generate-tile-vectors.mjs --check
 
@@ -155,25 +146,12 @@ jobs:
       - name: Rust check
         run: docker compose exec -T app sh -c "cd rust && cargo check --workspace --all-targets"
 
+      - name: Rust clippy
+        run: docker compose exec -T app sh -c "cd rust && cargo clippy --workspace --all-targets -- -D warnings"
+
       - name: Rust tests
         run: docker compose exec -T app sh -c "cd rust && cargo test --workspace"
 
       - name: Cleanup
         if: always()
         run: docker compose down
-
-  snow-cover-python:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install the snow cover fetcher's dependencies
-        run: pip install -r snow-cover/requirements.txt
-
-      - name: Python tests
-        run: python -m pytest snow-cover

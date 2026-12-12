@@ -93,10 +93,8 @@ fn osm_properties(
 /// - `sport` is set to something other than `skiing` or `ski`. Absent is fine; an *empty*
 ///   value is not, since it is set but is neither of the two.
 /// - the geometry is not a polygon or multipolygon.
-/// - the landuse is in an unsupported lifecycle state, such as `demolished`.
-///
-/// The status comes from the lifecycle resolution on `landuse` and the value is ignored —
-/// as upstream notes, it is always `winter_sports`.
+/// - the landuse is in an unsupported lifecycle state, such as `demolished`, or its value
+///   is not `winter_sports` (the extract also includes member ways of multipolygons).
 pub fn landuse(
     osm_type: &str,
     osm_id: i64,
@@ -114,7 +112,11 @@ pub fn landuse(
         return None;
     }
 
-    let status = status_and_value("landuse", tags).status?;
+    let resolved = status_and_value("landuse", tags);
+    let status = resolved.status?;
+    if resolved.value.as_deref() != Some("winter_sports") {
+        return None;
+    }
     Some(osm_properties(osm_type, osm_id, tags, status))
 }
 
@@ -215,6 +217,19 @@ mod tests {
                 "way",
                 1,
                 &tags(&[("landuse", "demolished")]),
+                GeometryKind::Polygon
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn non_winter_sports_landuse_is_rejected() {
+        assert!(
+            landuse(
+                "way",
+                1,
+                &tags(&[("landuse", "forest")]),
                 GeometryKind::Polygon
             )
             .is_none()

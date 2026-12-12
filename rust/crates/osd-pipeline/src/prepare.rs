@@ -1,13 +1,12 @@
 //! `prepare`: from the downloaded input files to the output files.
 //!
-//! Replaces `src/PrepareGeoJSON.ts` for the stages that are ported. It reads the same input
-//! files the TypeScript pipeline does (`input_*.osmjson` from Overpass or `OSM_INPUT_DIR`,
-//! and Skimap.org's GeoJSON), and writes `ski_areas.geojson`, `runs.geojson`, `lifts.geojson`
-//! and `spots.geojson`, their `mapboxgl_*` counterparts, the CSV exports, `openskidata.gpkg`
-//! and `metadata.json`. Not yet written: the tiles.
+//! Replaces `src/PrepareGeoJSON.ts`. It reads the same input files the TypeScript pipeline
+//! does (`input_*.osmjson` from Overpass or `OSM_INPUT_DIR`, and Skimap.org's GeoJSON), and
+//! writes `ski_areas.geojson`, `runs.geojson`, `lifts.geojson` and `spots.geojson`, their
+//! `mapboxgl_*` counterparts, the CSV exports, `openskidata.gpkg`, `metadata.json`, and
+//! optionally `openskimap.mbtiles`.
 //!
-//! Geocoding and elevation are applied when configured. Snow cover is not, so the output equals
-//! what the TypeScript pipeline produces with snow cover switched off.
+//! Geocoding and elevation are applied when configured.
 
 use crate::elevation::apply_elevation;
 use crate::format::{FormatInput, SkimapSkiArea, format_all_owned};
@@ -17,7 +16,6 @@ use osd_cache::CacheStore;
 use osd_cluster::engine::{ClusterOutput, Enrichment, Feature, cluster_enriched};
 use osd_enrich::elevation::{ElevationLoader, ElevationSource, RacemapSource, TileserverGlSource};
 use osd_enrich::http_geocoder::{HttpGeocoder, HttpGeocoderConfig, ServerType};
-use osd_enrich::snow::{CachedSnowCover, SnowCoverSource};
 use osd_osm::element::{Element, Feature as OsmFeature, Relation};
 use osd_osm::overpass::{convert_overpass_json, read_elements};
 use osd_out::geojson::{geometry_json, write_feature_collection};
@@ -51,137 +49,9 @@ pub struct PrepareConfig {
     pub geocoding: Option<GeocodingSettings>,
     /// The elevation server, if one is configured (`ELEVATION_SERVER_URL`).
     pub elevation: Option<ElevationSettings>,
-    /// Snow cover from the archive in the cache (`ENABLE_SNOW_COVER`): each run's history, and
-    /// the snow cover statistics of ski areas.
-    pub snow_cover: Option<SnowCoverSettings>,
     /// Build `openskimap.mbtiles` from the mapboxgl files with tippecanoe (`GENERATE_TILES`).
     /// The four layers are built in the input directory, as upstream's working directory.
     pub generate_tiles: bool,
-}
-
-/// How the snow cover archive is brought up to date before it is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnowCoverFetchPolicy {
-    /// Fetch the data for every pixel of every run.
-    Full,
-    /// Fetch only what the archive is missing, as it is configured to be filled.
-    Incremental,
-    /// Use the archive as it is.
-    None,
-}
-
-#[derive(Debug, Clone)]
-pub struct SnowCoverSettings {
-    pub fetch_policy: SnowCoverFetchPolicy,
-    /// The fetcher, `snow-cover/src/fetch_snow_data.py`, relative to the working directory.
-    pub script: PathBuf,
-    /// The Python to run it with; `None` is `snow-cover/venv/bin/python` if that exists, else
-    /// `python3`.
-    pub python: Option<PathBuf>,
-}
-
-impl SnowCoverSettings {
-    pub fn new(fetch_policy: SnowCoverFetchPolicy) -> Self {
-        SnowCoverSettings {
-            fetch_policy,
-            script: PathBuf::from("snow-cover/src/fetch_snow_data.py"),
-            python: None,
-        }
-    }
-}
-
-/// The pixels the runs cover, each once, as `{"h18v04": [[row, col], ...]}` in the order first
-/// seen: what the fetcher is asked to bring into the archive. The same extraction later reads
-/// the data back, so nothing that will be looked up is left out.
-pub fn snow_cover_pixels_json(runs: &[crate::format::RunOut]) -> String {
-    use rayon::prelude::*;
-    let per_run: Vec<Vec<osd_enrich::viirs::ViirsPixel>> = runs
-        .par_iter()
-        .map(|run| {
-            osd_enrich::viirs::geometry_pixels(&crate::format::geometry_of_run(&run.geometry))
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut tiles: Vec<String> = Vec::new();
-    let mut by_tile: std::collections::HashMap<String, Vec<[u32; 2]>> =
-        std::collections::HashMap::new();
-    for [h, v, col, row] in per_run.into_iter().flatten() {
-        if !seen.insert([h, v, col, row]) {
-            continue;
-        }
-        let tile = osd_enrich::snow::tile_id(h, v);
-        by_tile
-            .entry(tile.clone())
-            .or_insert_with(|| {
-                tiles.push(tile.clone());
-                Vec::new()
-            })
-            .push([row, col]);
-    }
-    let mut out = String::from("{");
-    for (i, tile) in tiles.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!("\"{tile}\":["));
-        out.push_str(
-            &by_tile[tile]
-                .iter()
-                .map(|[row, col]| format!("[{row},{col}]"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        out.push(']');
-    }
-    out.push('}');
-    out
-}
-
-/// Brings the snow cover archive up to date with the Python fetcher, which writes into the same
-/// cache file the processor reads: for the `Full` policy, the pixels of the runs; for
-/// `Incremental`, the missing weeks of the pixels the archive already has. A failure fails the
-/// run, as upstream's does.
-fn fetch_snow_cover(
-    settings: &SnowCoverSettings,
-    runs: &[crate::format::RunOut],
-    cache_path: &Path,
-    scratch_dir: &Path,
-) -> Result<()> {
-    let python = settings.python.clone().unwrap_or_else(|| {
-        let venv = PathBuf::from("snow-cover/venv/bin/python");
-        if venv.exists() {
-            venv
-        } else {
-            PathBuf::from("python3")
-        }
-    });
-    let mut command = std::process::Command::new(&python);
-    command
-        .arg(&settings.script)
-        .arg("--archive-file")
-        .arg(cache_path);
-    match settings.fetch_policy {
-        SnowCoverFetchPolicy::None => return Ok(()),
-        SnowCoverFetchPolicy::Incremental => {
-            command.arg("--fill-cache");
-        }
-        SnowCoverFetchPolicy::Full => {
-            if runs.is_empty() {
-                return Ok(());
-            }
-            let pixels = scratch_dir.join("snow_cover_pixels.json");
-            fs::write(&pixels, snow_cover_pixels_json(runs))?;
-            command.arg("--pixels-json").arg(&pixels);
-        }
-    }
-    tracing::info!("Running: {command:?}");
-    let status = command
-        .status()
-        .with_context(|| format!("starting {}", python.display()))?;
-    if !status.success() {
-        anyhow::bail!("Snow cover processing failed: {command:?} exited with {status}");
-    }
-    Ok(())
 }
 
 /// A reverse-geocoding server.
@@ -481,10 +351,7 @@ pub fn prepare(config: &PrepareConfig) -> Result<()> {
     let mut formatted = load_formatted(&config.input_dir)?;
 
     // The cache is shared by the geocoder and the elevation lookup, and opened only if needed.
-    let cache = if config.geocoding.is_some()
-        || config.elevation.is_some()
-        || config.snow_cover.is_some()
-    {
+    let cache = if config.geocoding.is_some() || config.elevation.is_some() {
         if let Some(parent) = config
             .cache_path
             .parent()
@@ -529,17 +396,6 @@ pub fn prepare(config: &PrepareConfig) -> Result<()> {
         source.close();
     }
 
-    if let Some(settings) = &config.snow_cover {
-        let started = std::time::Instant::now();
-        fetch_snow_cover(
-            settings,
-            &formatted.runs,
-            &config.cache_path,
-            &config.input_dir,
-        )?;
-        tracing::info!("fetch snow cover: {:?}", started.elapsed());
-    }
-
     let geocoder = match (&config.geocoding, &cache) {
         (Some(settings), Some(cache)) => Some(HttpGeocoder::new(
             HttpGeocoderConfig {
@@ -551,10 +407,6 @@ pub fn prepare(config: &PrepareConfig) -> Result<()> {
         )),
         _ => None,
     };
-    let snow_cover = match (&config.snow_cover, &cache) {
-        (Some(_), Some(cache)) => Some(CachedSnowCover { cache }),
-        _ => None,
-    };
     let output = cluster_enriched(
         formatted.into_cluster_input(),
         &Enrichment {
@@ -562,7 +414,6 @@ pub fn prepare(config: &PrepareConfig) -> Result<()> {
                 .as_ref()
                 .map(|g| g as &dyn osd_enrich::geocode::Geocoder),
             elevation: elevation_loader.as_ref(),
-            snow_cover: snow_cover.as_ref().map(|s| s as &dyn SnowCoverSource),
         },
     )?;
     let started = std::time::Instant::now();

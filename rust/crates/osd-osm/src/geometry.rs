@@ -7,6 +7,47 @@
 
 use crate::element::Position;
 
+/// Joins the member ways of a route into linestrings without reversing any way.
+///
+/// Replaces `joinDirectedWays`. Way direction is meaningful for routes (e.g. a downhill
+/// piste is drawn downhill), while member order often isn't, so ways are only joined head
+/// to tail. Ways that can't be joined that way (branches, opposing directions) start their
+/// own linestring.
+pub fn join_directed_ways(ways: &[Vec<i64>]) -> Vec<Vec<i64>> {
+    let mut lines: Vec<Vec<i64>> = Vec::new();
+    for way in ways {
+        if way.len() < 2 {
+            continue;
+        }
+        let mut line = way.clone();
+        // Repeatedly attach existing lines that connect head to tail.
+        let mut found = true;
+        while found && line[0] != line[line.len() - 1] {
+            found = false;
+            for i in 0..lines.len() {
+                let other = &lines[i];
+                if other[0] == other[other.len() - 1] {
+                    continue;
+                }
+                if other[other.len() - 1] == line[0] {
+                    let mut combined = lines.remove(i);
+                    combined.extend_from_slice(&line[1..]);
+                    line = combined;
+                    found = true;
+                    break;
+                } else if line[line.len() - 1] == other[0] {
+                    let other = lines.remove(i);
+                    line.extend_from_slice(&other[1..]);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// Joins ways that share end nodes into linestrings or closed rings.
 ///
 /// Ways that connect to nothing start a linestring of their own. Replaces `joinWays`.
@@ -240,6 +281,20 @@ mod tests {
     #[test]
     fn a_single_node_way_is_absorbed_by_the_line_it_touches() {
         assert_eq!(join_ways(&[vec![5], vec![5, 6]]), vec![vec![5, 6]]);
+    }
+
+    #[test]
+    fn join_directed_ways_never_reverses() {
+        // Out-of-order head-to-tail ways join in their original direction.
+        assert_eq!(
+            join_directed_ways(&[vec![3, 4, 5], vec![1, 2, 3]]),
+            vec![vec![1, 2, 3, 4, 5]]
+        );
+        // Opposing directions stay separate instead of reversing either way.
+        assert_eq!(
+            join_directed_ways(&[vec![1, 2, 3], vec![5, 4, 3]]),
+            vec![vec![1, 2, 3], vec![5, 4, 3]]
+        );
     }
 
     fn square() -> Vec<Position> {
