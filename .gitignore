@@ -1,11 +1,5 @@
 .DS_Store
 data/
-node_modules/
-dist/
 cache/
 output/
-npm-debug.log
-snow-cover/venv/
 rust/target/
-.pytest_cache/
-__pycache__/

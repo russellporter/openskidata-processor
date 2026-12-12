@@ -7,8 +7,8 @@
 # bypass the cooldown.
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /
+  - package-ecosystem: cargo
+    directory: /rust
     schedule:
       interval: weekly
       day: monday
@@ -16,7 +16,7 @@ updates:
       default-days: 7
       semver-major-days: 14
     groups:
-      npm-minor-and-patch:
+      cargo-minor-and-patch:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: docker
@@ -28,18 +28,6 @@ updates:
       default-days: 7
     groups:
       docker-minor-and-patch:
-        update-types: ["minor", "patch"]
-
-  - package-ecosystem: pip
-    directory: /snow-cover
-    schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 7
-      semver-major-days: 14
-    groups:
-      pip-minor-and-patch:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions

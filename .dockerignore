@@ -1,6 +1,4 @@
 data/
-node_modules/
-dist/
 .git/
 *.log
 .env*
@@ -8,8 +6,6 @@ dist/
 .DS_Store
 .vscode/
 .idea/
-coverage/
-venv/
 *.tmp
 *.temp
-rust/target
+rust/target/
