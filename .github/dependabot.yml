@@ -37,6 +37,11 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+    ignore:
+      # dtolnay/rust-toolchain has a branch per Rust version, including versions
+      # not yet released (e.g. 1.120.0), so Dependabot proposes toolchains that
+      # don't exist. Bump this pin by hand to the current stable release.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       github-actions-minor-and-patch:
         update-types: ["minor", "patch"]
