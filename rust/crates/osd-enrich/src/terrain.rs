@@ -219,8 +219,10 @@ pub fn decode_tile(data: &[u8]) -> Result<DecodedTile, String> {
             pixels.to_vec()
         } else {
             pixels
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, _]| [r, g, b])
                 .collect()
         };
         return Ok(DecodedTile {
@@ -240,13 +242,17 @@ pub fn decode_tile(data: &[u8]) -> Result<DecodedTile, String> {
         let rgb: Vec<u8> = match info.color_type {
             png::ColorType::Rgb => pixels.to_vec(),
             png::ColorType::Rgba => pixels
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, _]| [r, g, b])
                 .collect(),
             png::ColorType::Grayscale => pixels.iter().flat_map(|&v| [v, v, v]).collect(),
             png::ColorType::GrayscaleAlpha => pixels
-                .chunks_exact(2)
-                .flat_map(|p| [p[0], p[0], p[0]])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|&[v, _]| [v, v, v])
                 .collect(),
             png::ColorType::Indexed => return Err("png: unexpanded palette".into()),
         };
