@@ -239,6 +239,25 @@ pub fn within_m(a: &Geometry, b: &Geometry, metres: f64) -> bool {
     distance_m(a, b) <= metres
 }
 
+/// The area of a polygon on the ellipsoid, in square metres; zero for anything else.
+pub fn area_m2(geometry: &Geometry) -> f64 {
+    // Ring by ring, so that the winding direction does not matter.
+    let ring_area = |ring: &Vec<Position>| {
+        Polygon::new(line_string(ring), Vec::new())
+            .geodesic_area_signed()
+            .abs()
+    };
+    let polygon_area = |rings: &Vec<Vec<Position>>| {
+        let holes: f64 = rings.iter().skip(1).map(ring_area).sum();
+        (rings.first().map_or(0.0, ring_area) - holes).max(0.0)
+    };
+    match geometry {
+        Geometry::Polygon(rings) => polygon_area(rings),
+        Geometry::MultiPolygon(polygons) => polygons.iter().map(polygon_area).sum(),
+        _ => 0.0,
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Planar relations
 // ---------------------------------------------------------------------------------------

@@ -68,6 +68,10 @@ pub struct LiftProperties {
     pub bubble: Option<bool>,
     pub heating: Option<bool>,
     pub tunnel: Option<bool>,
+    pub operator: Option<String>,
+    pub colour: Option<String>,
+    #[serde(rename = "startDate")]
+    pub start_date: Option<String>,
     /// Associated lift-station spots, attached by `osd_cluster`'s station associator.
     pub stations: Vec<LiftStationSpotFeature>,
     #[serde(rename = "skiAreas")]

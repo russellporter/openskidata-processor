@@ -34,7 +34,7 @@ fn crossing(tags: &Tags) -> Option<SpotKind> {
 /// Position and access are independent derivations from two different tags, and an
 /// unrecognized value for either leaves just that part unknown rather than rejecting the
 /// station. `lift_id` is empty here: the station is attached to its lift later, during
-/// clustering, once it is known which lift it belongs to.
+/// clustering, once it is known which lift it belongs to. So is its building.
 fn lift_station(tags: &Tags) -> Option<SpotKind> {
     if tags.get("aerialway").map(String::as_str) != Some("station") {
         return None;
@@ -58,6 +58,8 @@ fn lift_station(tags: &Tags) -> Option<SpotKind> {
         position,
         entry,
         exit,
+        operator: tags.get("operator").filter(|v| !v.is_empty()).cloned(),
+        building: None,
         lift_id: String::new(),
     })
 }
@@ -137,6 +139,7 @@ mod tests {
             ("aerialway", "station"),
             ("aerialway:station", "top"),
             ("aerialway:access", "entry"),
+            ("operator", "Bergbahnen"),
         ]));
         assert_eq!(
             result,
@@ -145,6 +148,8 @@ mod tests {
                 position: Some(LiftStationPosition::Top),
                 entry: Some(true),
                 exit: Some(false),
+                operator: Some("Bergbahnen".to_owned()),
+                building: None,
                 lift_id: String::new(),
             }]
         );

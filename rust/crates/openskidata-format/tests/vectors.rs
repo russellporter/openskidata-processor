@@ -148,7 +148,7 @@ fn difficulty(value: &Option<String>) -> Option<RunDifficulty> {
 fn vectors_were_generated_from_the_pinned_format_version() {
     // A mismatch means vectors.json was generated against a different package version
     // than the one currently installed, so the expectations below prove nothing.
-    assert_eq!(vectors().format_version, "16.0.0");
+    assert_eq!(vectors().format_version, "16.1.0");
 }
 
 #[test]

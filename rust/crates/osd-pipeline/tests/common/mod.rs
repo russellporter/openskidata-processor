@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod unrecorded;
+
 use openskidata_format::{SkiAreaActivity, Status};
 use osd_cluster::engine::ClusterOutput;
 use osd_osm::element::{Element, Feature, Relation};
@@ -83,6 +85,7 @@ pub fn format(roles: &Roles) -> osd_pipeline::format::Formatted {
         ski_areas: features(&roles.ski_areas),
         sites: relations(&roles.sites),
         spots: features(&roles.spots),
+        station_buildings: Vec::new(),
         skimap: roles.skimap.iter().map(skimap).collect(),
     };
     format_all(&input).unwrap()
@@ -177,9 +180,9 @@ pub fn without_embedded_station_ski_areas(mut feature: Value) -> Value {
 }
 
 pub fn feature_json<P: serde::Serialize>(f: &osd_cluster::engine::Feature<P>) -> Value {
-    without_embedded_station_ski_areas(json!({
+    without_embedded_station_ski_areas(unrecorded::without_unrecorded_fields(json!({
         "type": "Feature",
         "geometry": osd_out::geojson::geometry_json(&f.geometry, f.elevations.as_deref()),
         "properties": serde_json::to_value(&f.properties).unwrap(),
-    }))
+    })))
 }

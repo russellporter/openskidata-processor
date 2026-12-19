@@ -366,10 +366,17 @@ fn osm_input_dir_replaces_the_overpass_queries() {
     let overpass = Server::start(Duration::ZERO, |_, _| (500, "{}".into()));
     let skimap = Server::start(Duration::ZERO, |_, _| (200, skimap_body()));
     let dir = scratch("osm-input-dir");
+    // Optional: copied if there is one, and one left from an earlier download is dropped.
+    let buildings = "input_lift_station_buildings.osmjson";
+    std::fs::write(dir.join(buildings), "old").unwrap();
     let mut config = config(dir.clone(), &overpass, &skimap);
-    config.osm_input_dir = Some(source);
+    config.osm_input_dir = Some(source.clone());
     download(&config).unwrap();
     assert_eq!(overpass.request_count(), 0);
+    assert!(!dir.join(buildings).exists());
+    std::fs::write(source.join(buildings), "new").unwrap();
+    download(&config).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(buildings)).unwrap(), "new");
     let metadata = std::fs::read_to_string(dir.join("input_download_metadata.json")).unwrap();
     assert!(
         metadata.contains(r#""dataTimestamp": "2026-11-02T10:11:12.000Z""#),

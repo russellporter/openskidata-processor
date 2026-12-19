@@ -53,6 +53,8 @@ pub enum SpotKind {
         position: Option<LiftStationPosition>,
         entry: Option<bool>,
         exit: Option<bool>,
+        operator: Option<String>,
+        building: Option<Box<LiftStationBuilding>>,
         #[serde(rename = "liftId")]
         lift_id: String,
     },
@@ -62,6 +64,22 @@ pub enum SpotKind {
     AvalancheTransceiverCheckpoint {},
     #[serde(rename = "halfpipe")]
     Halfpipe {},
+}
+
+/// The building a lift station is in. The text values are the OSM tags as mapped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiftStationBuilding {
+    pub sources: Vec<Source>,
+    /// `building=*`; `None` for an `aerialway=station` area that is not tagged as a building.
+    #[serde(rename = "buildingType")]
+    pub building_type: Option<String>,
+    pub material: Option<String>,
+    pub colour: Option<String>,
+    #[serde(rename = "roofColour")]
+    pub roof_colour: Option<String>,
+    pub levels: Option<f64>,
+    #[serde(rename = "footprintInSquareMeters")]
+    pub footprint_in_square_meters: u32,
 }
 
 /// A lift-station spot as embedded in `LiftProperties::stations`.

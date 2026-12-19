@@ -3,6 +3,10 @@
 //! GeoJSON, mapboxgl GeoJSON and CSV files it writes are compared with what the real
 //! TypeScript `prepare` wrote for the same inputs.
 
+#[path = "common/unrecorded.rs"]
+mod unrecorded;
+use unrecorded::without_unrecorded_fields;
+
 use osd_pipeline::prepare::{PrepareConfig, prepare};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -150,7 +154,11 @@ fn files_written_by_prepare_match_the_typescript_output() {
             assert_eq!(got.len(), want.len(), "scene {n} {file}: feature count");
             for (i, (g, w)) in got.iter().zip(want).enumerate() {
                 let (g, w) = (
-                    without_embedded_station_ski_areas(g.clone()),
+                    without_embedded_station_ski_areas(if file.starts_with("mapboxgl") {
+                        g.clone()
+                    } else {
+                        without_unrecorded_fields(g.clone())
+                    }),
                     without_embedded_station_ski_areas(w.clone()),
                 );
                 assert!(

@@ -38,6 +38,8 @@ To download data for only a specific area, specify a GeoJSON format bounding box
 
 Instead of querying the Overpass API, the OSM input can be read from pre-extracted files: set `OSM_INPUT_DIR` to a directory containing `input_runs.osmjson`, `input_lifts.osmjson`, `input_ski_areas.osmjson`, `input_ski_area_sites.osmjson` and `input_spots.osmjson` in Overpass JSON format, as produced nightly from a planet file by `osm-preprocess`. `OSM_INPUT_DIR` can't be combined with `BBOX`.
 
+`osm-preprocess` also writes `input_lift_station_buildings.osmjson`, the buildings around lift ends and stations. It is optional: the Overpass queries don't fetch it, and without it only stations mapped as an area get a `building`, and no stations are created for lifts that end in a building but have none mapped.
+
 The output is placed in files within the `data` folder. The output location can be overridden by setting `OUTPUT_DIR`.
 
 The GeoPackage file (`openskidata.gpkg`) contains ski areas, runs, lifts, and spots in a single file, making it easy to use with GIS software like QGIS.

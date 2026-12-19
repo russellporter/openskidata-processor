@@ -34,6 +34,8 @@ pub const LIFTS: &str = "input_lifts.osmjson";
 pub const SKI_AREAS: &str = "input_ski_areas.osmjson";
 pub const SKI_AREA_SITES: &str = "input_ski_area_sites.osmjson";
 pub const SPOTS: &str = "input_spots.osmjson";
+/// Optional: only `osm-preprocess` writes it, as Overpass cannot select these buildings.
+pub const STATION_BUILDINGS: &str = "input_lift_station_buildings.osmjson";
 pub const SKIMAP: &str = "input_skimap_ski_areas.geojson";
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,14 @@ fn features_from_osm_json(path: &Path) -> Result<Vec<OsmFeature>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     convert_overpass_json(BufReader::new(file))
         .with_context(|| format!("converting {}", path.display()))
+}
+
+fn station_buildings(path: &Path) -> Result<Vec<OsmFeature>> {
+    if !path.exists() {
+        tracing::info!("no {}: few lift stations get a building", path.display());
+        return Ok(Vec::new());
+    }
+    features_from_osm_json(path)
 }
 
 fn relations_from_osm_json(path: &Path) -> Result<Vec<Relation>> {
@@ -329,6 +339,7 @@ pub fn load_formatted(input_dir: &Path) -> Result<crate::format::Formatted> {
         ski_areas: features_from_osm_json(&input_dir.join(SKI_AREAS))?,
         sites: relations_from_osm_json(&input_dir.join(SKI_AREA_SITES))?,
         spots: features_from_osm_json(&input_dir.join(SPOTS))?,
+        station_buildings: station_buildings(&input_dir.join(STATION_BUILDINGS))?,
         skimap: skimap_ski_areas(&input_dir.join(SKIMAP))?,
     };
     tracing::info!(

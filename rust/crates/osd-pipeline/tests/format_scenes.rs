@@ -5,6 +5,10 @@
 //! Everything is compared, including ids (exact content hashes) and viewport hints (relative
 //! tolerance 1e-9). Embedded site ski areas are compared by id.
 
+#[path = "common/unrecorded.rs"]
+mod unrecorded;
+use unrecorded::without_unrecorded_fields;
+
 use openskidata_format::{SkiAreaActivity, Status};
 use osd_normalize::topology::InputGeometry;
 use osd_osm::element::{Element, Geometry};
@@ -151,7 +155,9 @@ fn actual(formatted: &Formatted) -> Expected {
             .map(|l| {
                 let mut properties = serde_json::to_value(&l.properties).unwrap();
                 with_sites(&mut properties, &l.site_ski_areas);
-                json!({ "geometry": geometry_json(&l.geometry), "properties": properties })
+                without_unrecorded_fields(
+                    json!({ "geometry": geometry_json(&l.geometry), "properties": properties }),
+                )
             })
             .collect(),
         spots: formatted
@@ -160,10 +166,10 @@ fn actual(formatted: &Formatted) -> Expected {
             .map(|s| {
                 let mut properties = serde_json::to_value(&s.properties).unwrap();
                 with_sites(&mut properties, &s.site_ski_areas);
-                json!({
+                without_unrecorded_fields(json!({
                     "geometry": { "type": "Point", "coordinates": s.coordinates },
                     "properties": properties,
-                })
+                }))
             })
             .collect(),
     }
@@ -182,6 +188,7 @@ fn every_recorded_scene_is_reproduced() {
             ski_areas: features(&scene.roles.ski_areas),
             sites: relations(&scene.roles.sites),
             spots: features(&scene.roles.spots),
+            station_buildings: Vec::new(),
             skimap: scene.roles.skimap.iter().map(skimap).collect(),
         };
         let formatted = match format_all(&input) {

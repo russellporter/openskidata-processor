@@ -27,12 +27,15 @@ use openskidata_format::{
     convention::run_difficulty_convention_for_positions, lift::LiftProperties, run::RunProperties,
     source::Source,
 };
+use osd_cluster::spatial;
+use osd_cluster::station_buildings::StationBuildingIn;
 use osd_normalize::normalize::{RunInput, RunOutput, line_viewport_hint, normalize_runs};
 use osd_normalize::topology::InputGeometry;
 use osd_osm::element::{Feature, Geometry, MemberType, Position, Relation};
 use osd_osm::validity::is_valid;
 use osd_store::FixedCoord;
 use osd_store::feature_id::feature_id;
+use osd_tags::building::{is_station, lift_station_building};
 use osd_tags::lift::{LiftTagProperties, lift_properties};
 use osd_tags::run::{RunTagProperties, run_properties};
 use osd_tags::site::{SiteMember, SiteProvider};
@@ -41,6 +44,7 @@ use osd_tags::ski_area::{
 };
 use osd_tags::spot::spots;
 use rayon::prelude::*;
+use std::collections::HashSet;
 
 /// `FeatureBuilder.DEFERRED_FEATURE_ID`.
 pub const DEFERRED_FEATURE_ID: &str = "__deferred_feature_id__";
@@ -64,6 +68,8 @@ pub struct FormatInput {
     pub ski_areas: Vec<Feature>,
     pub sites: Vec<Relation>,
     pub spots: Vec<Feature>,
+    /// Buildings around lift ends and stations, if the input has them.
+    pub station_buildings: Vec<Feature>,
     pub skimap: Vec<SkimapSkiArea>,
 }
 
@@ -110,6 +116,7 @@ pub struct Formatted {
     pub runs: Vec<RunOut>,
     pub lifts: Vec<LiftOut>,
     pub spots: Vec<SpotOut>,
+    pub station_buildings: Vec<StationBuildingIn>,
 }
 
 // --------------------------------------------------------------------------------------
@@ -501,6 +508,7 @@ pub fn format_all(input: &FormatInput) -> Result<Formatted> {
         ski_areas: input.ski_areas.clone(),
         sites: input.sites.clone(),
         spots: input.spots.clone(),
+        station_buildings: input.station_buildings.clone(),
         skimap: input.skimap.clone(),
     })
 }
@@ -601,6 +609,17 @@ pub fn format_all_owned(input: FormatInput) -> Result<Formatted> {
         })
         .collect();
 
+    // The buildings of lift stations. A station mapped as an area is one too, so some are known
+    // even without the separate input.
+    let mut seen = HashSet::new();
+    out.station_buildings = input
+        .station_buildings
+        .iter()
+        .chain(&input.spots)
+        .filter_map(station_building)
+        .filter(|b| seen.insert(b.properties.sources[0].id.clone()))
+        .collect();
+
     // Spots.
     let spot_groups: Vec<Vec<SpotOut>> = input
         .spots
@@ -641,6 +660,23 @@ pub fn format_all_owned(input: FormatInput) -> Result<Formatted> {
 
 fn ids(summaries: Vec<SkiAreaSummaryFeature>) -> Vec<String> {
     summaries.into_iter().map(|s| s.properties.id).collect()
+}
+
+fn station_building(feature: &Feature) -> Option<StationBuildingIn> {
+    if !matches!(
+        feature.geometry,
+        Geometry::Polygon(_) | Geometry::MultiPolygon(_)
+    ) {
+        return None;
+    }
+    let mut properties =
+        lift_station_building(&feature.tags, feature.osm_type.as_str(), feature.id)?;
+    properties.footprint_in_square_meters = spatial::area_m2(&feature.geometry).round() as u32;
+    Some(StationBuildingIn {
+        geometry: feature.geometry.clone(),
+        properties,
+        is_station: is_station(&feature.tags),
+    })
 }
 
 fn geometry_kind(geometry: &Geometry) -> osd_store::GeometryKind {
@@ -692,6 +728,9 @@ fn lift_properties_full(tags: LiftTagProperties, id: String, hint: ViewportHint)
         bubble: tags.bubble,
         heating: tags.heating,
         tunnel: tags.tunnel,
+        operator: tags.operator,
+        colour: tags.colour,
+        start_date: tags.start_date,
         stations: Vec::new(),
         ski_areas: Vec::new(),
         sources: tags.sources,
@@ -786,6 +825,7 @@ impl Formatted {
                     site_ski_areas: s.site_ski_areas,
                 })
                 .collect(),
+            station_buildings: self.station_buildings,
         }
     }
 }

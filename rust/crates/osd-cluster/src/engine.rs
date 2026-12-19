@@ -15,6 +15,7 @@
 //! visits children in key order with one visited set per seed.
 
 use crate::spatial::{self, BBox};
+use crate::station_buildings::{StationBuildingIn, StationBuildings};
 use crate::stats;
 use crate::turf;
 use anyhow::{Result, bail};
@@ -27,7 +28,8 @@ use openskidata_format::ski_area::{
 };
 use openskidata_format::source::Source;
 use openskidata_format::spot::{
-    FeatureTag, LiftStationSpotFeature, PointTag, SpotGeometry, SpotKind, SpotProperties,
+    FeatureTag, LiftStationBuilding, LiftStationSpotFeature, PointTag, SpotBaseProperties,
+    SpotGeometry, SpotKind, SpotProperties,
 };
 use openskidata_format::viewport_hint::{ViewportHint, compute_viewport_hint};
 use openskidata_format::{
@@ -37,11 +39,14 @@ use osd_enrich::elevation::{ElevationLoader, geometry_elevations};
 use osd_enrich::geocode::{Geocoder, geocode_geometry};
 use osd_enrich::places::{sort_places, unique_places};
 use osd_osm::element::{Geometry, Position};
+use osd_store::feature_id::feature_id;
 use rstar::{AABB, RTree, RTreeObject};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_DISTANCE_KM: f64 = 0.5;
+/// A station this close to the end of its lift is that end's station.
+const STATION_AT_END_KM: f64 = 0.03;
 const MAX_SKI_AREA_MERGE_DISTANCE_KM: f64 = 0.25;
 
 const ALL_ACTIVITIES: [SkiAreaActivity; 2] = [SkiAreaActivity::Downhill, SkiAreaActivity::Nordic];
@@ -96,6 +101,7 @@ pub struct ClusterInput {
     pub lifts: Vec<LiftIn>,
     pub runs: Vec<RunIn>,
     pub spots: Vec<SpotIn>,
+    pub station_buildings: Vec<StationBuildingIn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +256,7 @@ pub struct Engine {
     ski_area_tree: RTree<IndexEntry>,
     /// The box each ski area has in `ski_area_tree`, to take it out again.
     ski_area_envelopes: HashMap<usize, AABB<[f64; 2]>>,
+    station_buildings: StationBuildings,
 }
 
 // --------------------------------------------------------------------------------------
@@ -295,6 +302,7 @@ impl Engine {
             tree: RTree::new(),
             ski_area_tree: RTree::new(),
             ski_area_envelopes: HashMap::new(),
+            station_buildings: StationBuildings::new(input.station_buildings),
         };
 
         for area in input.ski_areas {
@@ -1373,6 +1381,8 @@ impl Engine {
             let inferred =
                 infer_station_position(station_elevation, self.objects[lift].elevations.as_deref());
 
+            let station_building = self.building_of_station(station, lift, point);
+
             let o = &mut self.objects[station];
             o.geometry = Geometry::Point(point);
             // Snapped onto the lift, the station is where its old elevation no longer applies.
@@ -1391,9 +1401,13 @@ impl Engine {
             });
             if let Payload::Spot { properties } = &mut o.payload
                 && let SpotKind::LiftStation {
-                    lift_id, position, ..
+                    lift_id,
+                    position,
+                    building,
+                    ..
                 } = &mut properties.kind
             {
+                *building = station_building.map(Box::new);
                 *lift_id = lift_key;
                 if position.is_none() {
                     *position = inferred;
@@ -1413,6 +1427,162 @@ impl Engine {
         }
         for station in orphaned {
             self.remove(station);
+        }
+    }
+
+    /// The building of a mapped station that is being snapped to `point` on `lift`.
+    fn building_of_station(
+        &self,
+        station: usize,
+        lift: usize,
+        point: Position,
+    ) -> Option<LiftStationBuilding> {
+        let o = &self.objects[station];
+        let (Geometry::Point(mapped), Payload::Spot { properties }) = (&o.geometry, &o.payload)
+        else {
+            return None;
+        };
+        let source = properties.base.sources.first()?;
+        let end = lift_ends(&self.objects[lift].geometry)
+            .into_iter()
+            .flatten()
+            .find(|end| osd_turf::distance_km(*end, point) <= STATION_AT_END_KM);
+        self.station_buildings
+            .find(Some((*mapped, &source.id)), end)
+            .cloned()
+    }
+
+    /// Creates a station at each end of an operating lift that is in a building but has no
+    /// mapped station.
+    ///
+    /// This comes last, so that stations nobody mapped have no say in which ski areas there are
+    /// or what describes them.
+    fn add_stations_in_unmapped_buildings(&mut self, geocoder: Option<&dyn Geocoder>) {
+        let lifts: Vec<usize> = self
+            .by_key
+            .values()
+            .copied()
+            .filter(|&i| {
+                let o = &self.objects[i];
+                o.alive
+                    && matches!(
+                        &o.payload,
+                        // An ordinary railway's way ends wherever the mapper split it.
+                        Payload::Lift { properties, lift_type, .. }
+                            if properties.status == Status::Operating
+                                && *lift_type != LiftType::Railway
+                    )
+            })
+            .collect();
+        let mut added = 0;
+        for lift in lifts {
+            let Some(ends) = lift_ends(&self.objects[lift].geometry) else {
+                continue;
+            };
+            for (end, is_last) in [(ends[0], false), (ends[1], true)] {
+                let Some(building) = self.station_buildings.find(None, Some(end)).cloned() else {
+                    continue;
+                };
+                if self.has_station(lift, end, &building) {
+                    continue;
+                }
+                let id = feature_id("spot", "Point", |w| w.position(&[end[0], end[1]]));
+                // Already the station of another lift that ends at the same node.
+                if self.by_key.contains_key(&id) {
+                    continue;
+                }
+                self.add_station(lift, end, is_last, id, building, geocoder);
+                added += 1;
+            }
+        }
+        tracing::info!("added {added} lift stations that are only mapped as a building");
+    }
+
+    /// Whether a lift has a station at one of its ends, or in the building there.
+    fn has_station(&self, lift: usize, end: Position, at: &LiftStationBuilding) -> bool {
+        let Payload::Lift { station_ids, .. } = &self.objects[lift].payload else {
+            return false;
+        };
+        station_ids
+            .iter()
+            .filter_map(|id| self.by_key.get(id))
+            .map(|&i| &self.objects[i])
+            .filter(|o| o.alive)
+            .any(|o| {
+                let near = matches!(o.geometry, Geometry::Point(p)
+                    if osd_turf::distance_km(p, end) <= STATION_AT_END_KM);
+                near || matches!(&o.payload, Payload::Spot { properties }
+                    if matches!(&properties.kind, SpotKind::LiftStation { building: Some(b), .. }
+                        if b.sources == at.sources))
+            })
+    }
+
+    fn add_station(
+        &mut self,
+        lift: usize,
+        end: Position,
+        is_last: bool,
+        id: String,
+        building: LiftStationBuilding,
+        geocoder: Option<&dyn Geocoder>,
+    ) {
+        let o = &self.objects[lift];
+        let Payload::Lift { properties, .. } = &o.payload else {
+            return;
+        };
+        let geometry = Geometry::Point(end);
+        let elevation = o
+            .elevations
+            .as_ref()
+            .and_then(|z| if is_last { z.last() } else { z.first() }.copied());
+        let elevations = elevation.map(|z| vec![z]);
+        let places = match geocoder.map(|g| geocode_geometry(g, &geometry)) {
+            Some(Ok(places)) => places,
+            Some(Err(error)) => {
+                tracing::warn!("failed geocoding {id}: {error}");
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let kind = SpotKind::LiftStation {
+            name: None,
+            position: infer_station_position(elevation, o.elevations.as_deref()),
+            entry: None,
+            exit: None,
+            operator: None,
+            building: Some(Box::new(building)),
+            lift_id: o.key.clone(),
+        };
+        let station = Obj {
+            key: id.clone(),
+            alive: true,
+            elevations: elevations.clone(),
+            ski_areas: o.ski_areas.clone(),
+            activities: spot_activities(&kind),
+            is_in_ski_area_polygon: o.is_in_ski_area_polygon,
+            is_in_ski_area_site: o.is_in_ski_area_site,
+            only_in_ski_area_polygon: false,
+            is_partial_ski_area_match: false,
+            site_ski_areas: o.site_ski_areas.clone(),
+            is_basis_for_new_ski_area: false,
+            payload: Payload::Spot {
+                properties: SpotProperties {
+                    base: SpotBaseProperties {
+                        feature_type: FeatureType::Spot,
+                        id: id.clone(),
+                        ski_areas: Vec::new(),
+                        sources: properties.sources.clone(),
+                        places,
+                        viewport_hint: hint_for(&[(&geometry, elevations.as_deref())]),
+                    },
+                    kind,
+                },
+            },
+            geometry,
+        };
+        self.insert(station);
+        if let Payload::Lift { station_ids, .. } = &mut self.objects[lift].payload {
+            station_ids.push(id);
         }
     }
 
@@ -1666,6 +1836,9 @@ impl Engine {
         step("augment ski areas", || self.augment_ski_areas(geocoder));
         step("remove ski areas without a geometry", || {
             self.remove_ski_areas_without_geometry()
+        });
+        step("add stations in unmapped buildings", || {
+            self.add_stations_in_unmapped_buildings(geocoder)
         });
     }
 
@@ -1949,6 +2122,14 @@ fn sequences_of(geometry: &Geometry, elevations: Option<&[f64]>) -> Vec<Vec<[f64
             .iter()
             .flat_map(|rings| rings.iter().map(|r| line(r)).collect::<Vec<_>>())
             .collect(),
+    }
+}
+
+/// The first and last position of a lift mapped as one line.
+fn lift_ends(geometry: &Geometry) -> Option<[Position; 2]> {
+    match geometry {
+        Geometry::LineString(line) => Some([*line.first()?, *line.last()?]),
+        _ => None,
     }
 }
 

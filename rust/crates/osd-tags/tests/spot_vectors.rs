@@ -63,6 +63,9 @@ fn spots_match_the_live_implementation() {
             ] {
                 object.remove(key);
             }
+            // Added since the expected output was recorded; tested in `spot.rs`.
+            object.remove("operator");
+            object.remove("building");
             let mut expected_props = expected_props.clone();
             let expected_object = expected_props.as_object_mut().expect("an object");
             for key in [

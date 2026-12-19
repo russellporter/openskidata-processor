@@ -90,5 +90,6 @@
 
 pub mod engine;
 pub mod spatial;
+pub mod station_buildings;
 pub mod stats;
 pub mod turf;

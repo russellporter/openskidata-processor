@@ -157,6 +157,7 @@ pub fn spot(f: &Feature<SpotProperties>) -> Value {
             entry,
             exit,
             lift_id,
+            ..
         } => {
             properties.insert("name".into(), json!(name));
             properties.insert("liftId".into(), json!(lift_id));

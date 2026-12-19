@@ -161,6 +161,10 @@ pub struct LiftTagProperties {
     pub heating: Option<bool>,
     pub detachable: Option<bool>,
     pub tunnel: Option<bool>,
+    pub operator: Option<String>,
+    pub colour: Option<String>,
+    #[serde(rename = "startDate")]
+    pub start_date: Option<String>,
     pub access: Option<Access>,
     pub sources: Vec<Source>,
     pub websites: Vec<String>,
@@ -179,6 +183,7 @@ pub fn lift_properties(tags: &Tags, osm_type: &str, osm_id: i64) -> Option<LiftT
     let (status, lift_type) = (status?, lift_type?);
 
     let get = |key: &str| tags.get(key).map(String::as_str);
+    let text = |key: &str| get(key).filter(|v| !v.is_empty()).map(str::to_owned);
     let reference = osm_ref(tags);
     Some(LiftTagProperties {
         feature_type: FeatureType::Lift,
@@ -189,9 +194,7 @@ pub fn lift_properties(tags: &Tags, osm_type: &str, osm_id: i64) -> Option<LiftT
         reference,
         ref_fr_cairn: first_value(tags, "ref:FR:CAIRN"),
         // `tags.description || null`: unlike runs, an empty description is no description.
-        description: get("description")
-            .filter(|d| !d.is_empty())
-            .map(str::to_owned),
+        description: text("description"),
         occupancy: osm_number(get("aerialway:occupancy")),
         capacity: osm_number(get("aerialway:capacity")),
         duration: duration_seconds(get("aerialway:duration")),
@@ -199,6 +202,9 @@ pub fn lift_properties(tags: &Tags, osm_type: &str, osm_id: i64) -> Option<LiftT
         heating: osm_boolean(get("aerialway:heating")),
         detachable: osm_boolean(get("aerialway:detachable")),
         tunnel: tunnel(tags),
+        operator: text("operator"),
+        colour: text("colour"),
+        start_date: text("start_date"),
         access: (get("access") == Some("private")).then_some(Access::Private),
         sources: vec![Source {
             source_type: SourceType::Openstreetmap,
@@ -225,6 +231,24 @@ mod tests {
         let (status, lift_type) = status_and_lift_type(&tags(&[("aerialway", "chair_lift")]));
         assert_eq!(status, Some(Status::Operating));
         assert_eq!(lift_type, Some(LiftType::ChairLift));
+    }
+
+    #[test]
+    fn operator_colour_and_start_date_are_as_mapped() {
+        let lift = lift_properties(
+            &tags(&[
+                ("aerialway", "gondola"),
+                ("operator", "Zermatt Bergbahnen AG"),
+                ("colour", "#04B404"),
+                ("start_date", "~1985"),
+            ]),
+            "way",
+            1,
+        )
+        .unwrap();
+        assert_eq!(lift.operator.as_deref(), Some("Zermatt Bergbahnen AG"));
+        assert_eq!(lift.colour.as_deref(), Some("#04B404"));
+        assert_eq!(lift.start_date.as_deref(), Some("~1985"));
     }
 
     #[test]

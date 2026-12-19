@@ -96,7 +96,11 @@ fn every_lift_matches_the_live_formatter() {
             serde_json::json!([]),
             "stations are attached later by clustering"
         );
-        let actual = serde_json::to_value(actual.expect("accepted")).unwrap();
+        // Added since the expected output was recorded; tested in `lift.rs`.
+        let actual = without(
+            serde_json::to_value(actual.expect("accepted")).unwrap(),
+            &["operator", "colour", "startDate"],
+        );
         assert!(
             same(&actual, &expected),
             "tags {:?}\n  actual:   {actual}\n  expected: {expected}",

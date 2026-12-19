@@ -40,7 +40,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::prepare::{LIFTS, RUNS, SKI_AREA_SITES, SKI_AREAS, SKIMAP, SPOTS};
+use crate::prepare::{LIFTS, RUNS, SKI_AREA_SITES, SKI_AREAS, SKIMAP, SPOTS, STATION_BUILDINGS};
 
 pub const SKIMAP_URL: &str = "https://skimap.org/SkiAreas/index.geojson";
 pub const OVERPASS_LZ4: &str = "https://lz4.overpass-api.de/api/interpreter";
@@ -355,6 +355,11 @@ fn copy_osm_files(source: &Path, dir: &Path) -> Result<()> {
         std::fs::copy(&from, dir.join(file))
             .with_context(|| format!("copying {}", from.display()))?;
     }
+    let buildings = source.join(STATION_BUILDINGS);
+    if buildings.exists() {
+        std::fs::copy(&buildings, dir.join(STATION_BUILDINGS))
+            .with_context(|| format!("copying {}", buildings.display()))?;
+    }
     Ok(())
 }
 
@@ -425,6 +430,12 @@ pub fn download(config: &DownloadConfig) -> Result<()> {
     std::fs::create_dir_all(&config.dir)?;
     let started_at = now_iso();
     let bbox = config.bbox.as_deref();
+
+    // Optional, so one from an earlier download would otherwise be used unnoticed.
+    match std::fs::remove_file(config.dir.join(STATION_BUILDINGS)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
 
     let skimap_downloaded_at = std::thread::scope(|scope| -> Result<String> {
         let skimap = scope.spawn(|| -> Result<String> {
