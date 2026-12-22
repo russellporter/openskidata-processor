@@ -549,6 +549,37 @@ impl Engine {
         found
     }
 
+    /// Cheap O(1) non-spatial filters for `find_nearby`, evaluated before any geometric predicate.
+    fn matches_non_spatial_filters(
+        &self,
+        index: usize,
+        ctx: &Context,
+        visited: &HashSet<usize>,
+    ) -> bool {
+        let o = &self.objects[index];
+        if !o.alive || o.is_ski_area() || visited.contains(&index) {
+            return false;
+        }
+        if !ctx.activities.is_empty() && !ctx.activities.iter().any(|a| o.activities.contains(a)) {
+            return false;
+        }
+        if (ctx.search_type != SearchType::Contains || ctx.buffer_km.is_some())
+            && o.only_in_ski_area_polygon
+        {
+            return false;
+        }
+        if o.ski_areas.contains(&ctx.id) {
+            return false;
+        }
+        if ctx.exclude_assigned && !o.ski_areas.is_empty() {
+            return false;
+        }
+        if ctx.exclude_partial_ski_area_matches && o.is_partial_ski_area_match {
+            return false;
+        }
+        true
+    }
+
     /// `findNearbyObjects`: objects matching a search, in key order, with the visited set
     /// updated. `sources` is the query geometry; several sources stand for their union.
     fn find_nearby(
@@ -558,60 +589,60 @@ impl Engine {
         visited: &mut HashSet<usize>,
     ) -> Vec<usize> {
         let buffer_m = ctx.buffer_km.map(|km| km * 1000.0).unwrap_or(0.0);
-        let mut candidates: HashSet<usize> = HashSet::new();
-        for source in sources {
-            let envelope = aabb(spatial::expand(spatial::bbox(source), buffer_m));
-            for entry in self.tree.locate_in_envelope_intersecting(envelope) {
-                candidates.insert(entry.index);
-            }
-        }
+        let dedup = sources.len() > 1;
+        let mut matched: HashSet<usize> = HashSet::new();
+        let mut found: Vec<usize> = Vec::new();
 
-        let mut found: Vec<usize> = candidates
-            .into_iter()
-            .filter(|&i| {
-                let o = &self.objects[i];
-                if !o.alive || o.is_ski_area() || visited.contains(&i) {
-                    return false;
+        for &source in sources {
+            let envelope = aabb(spatial::expand(spatial::bbox(source), buffer_m));
+            let mut prepared: Option<spatial::PreparedGeometry> = None;
+            for entry in self.tree.locate_in_envelope_intersecting(envelope) {
+                let i = entry.index;
+                if dedup && matched.contains(&i) {
+                    continue;
                 }
+                if !self.matches_non_spatial_filters(i, ctx, visited) {
+                    continue;
+                }
+                let o = &self.objects[i];
                 let spatial_match = match (ctx.search_type, ctx.buffer_km) {
-                    (SearchType::Intersects, Some(km)) => sources
-                        .iter()
-                        .any(|s| spatial::within_m(&o.geometry, s, km * 1000.0)),
+                    (SearchType::Intersects, Some(_)) => {
+                        #[cfg(test)]
+                        test_counters::record_within_m();
+                        spatial::within_m(&o.geometry, source, buffer_m)
+                    }
                     (SearchType::Contains, None) => {
-                        sources.iter().any(|s| spatial::covered_by(&o.geometry, s))
+                        let p = prepared.get_or_insert_with(|| {
+                            #[cfg(test)]
+                            test_counters::record_prepare_source();
+                            spatial::PreparedGeometry::new(source)
+                        });
+                        #[cfg(test)]
+                        test_counters::record_covered_by();
+                        p.covered_by(&o.geometry)
                     }
                     (SearchType::Intersects, None) => {
-                        sources.iter().any(|s| spatial::intersects(&o.geometry, s))
+                        let p = prepared.get_or_insert_with(|| {
+                            #[cfg(test)]
+                            test_counters::record_prepare_source();
+                            spatial::PreparedGeometry::new(source)
+                        });
+                        #[cfg(test)]
+                        test_counters::record_intersects();
+                        p.intersects(&o.geometry)
                     }
                     (SearchType::Contains, Some(_)) => {
                         unreachable!("a buffered containment search is never issued")
                     }
                 };
-                if !spatial_match {
-                    return false;
+                if spatial_match {
+                    if dedup {
+                        matched.insert(i);
+                    }
+                    found.push(i);
                 }
-                if !ctx.activities.is_empty()
-                    && !ctx.activities.iter().any(|a| o.activities.contains(a))
-                {
-                    return false;
-                }
-                if (ctx.search_type != SearchType::Contains || ctx.buffer_km.is_some())
-                    && o.only_in_ski_area_polygon
-                {
-                    return false;
-                }
-                if o.ski_areas.contains(&ctx.id) {
-                    return false;
-                }
-                if ctx.exclude_assigned && !o.ski_areas.is_empty() {
-                    return false;
-                }
-                if ctx.exclude_partial_ski_area_matches && o.is_partial_ski_area_match {
-                    return false;
-                }
-                true
-            })
-            .collect();
+            }
+        }
         found.sort_by(|&a, &b| self.objects[a].key.cmp(&self.objects[b].key));
         visited.extend(found.iter().copied());
         found
@@ -653,22 +684,19 @@ impl Engine {
     /// The geometries a ski area searches from (`getObjectDerivedSkiAreaGeometry`): its
     /// members, or its own geometry when it has none. A union's distance to anything is the
     /// minimum over its parts, so the parts stand in for the union.
-    fn derived_sources(&self, ski_area: usize) -> Vec<Geometry> {
-        let members: Vec<usize> = self
+    fn derived_sources(&self, ski_area: usize) -> Vec<&Geometry> {
+        let members: Vec<&Geometry> = self
             .members_of(&self.objects[ski_area].key)
             .into_iter()
-            .filter(|&m| {
+            .filter_map(|m| {
                 let o = &self.objects[m];
-                !o.only_in_ski_area_polygon && !o.is_partial_ski_area_match
+                (!o.only_in_ski_area_polygon && !o.is_partial_ski_area_match).then_some(&o.geometry)
             })
             .collect();
         if members.is_empty() {
-            vec![self.objects[ski_area].geometry.clone()]
+            vec![&self.objects[ski_area].geometry]
         } else {
             members
-                .iter()
-                .map(|&m| self.objects[m].geometry.clone())
-                .collect()
         }
     }
 
@@ -714,13 +742,12 @@ impl Engine {
                 exclude_partial_ski_area_matches: true,
                 ..object_ctx.clone()
             };
-            let sources: Vec<Geometry> = if o.is_ski_area() {
-                self.derived_sources(object)
+            let nearby = if o.is_ski_area() {
+                let sources = self.derived_sources(object);
+                self.find_nearby(&sources, &buffered, visited)
             } else {
-                vec![o.geometry.clone()]
+                self.find_nearby(&[&o.geometry], &buffered, visited)
             };
-            let refs: Vec<&Geometry> = sources.iter().collect();
-            let nearby = self.find_nearby(&refs, &buffered, visited);
             found.extend(self.process_found(&object_ctx, nearby, visited));
         }
         found
@@ -2304,6 +2331,406 @@ mod station_position_tests {
         assert_eq!(
             infer_station_position(Some(1900.0), Some(&[2000.0, 1500.0, 1000.0])),
             Some(Top)
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_counters {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Counts {
+        pub within_m: usize,
+        pub covered_by: usize,
+        pub intersects: usize,
+        pub prepare_source: usize,
+    }
+
+    thread_local! {
+        static WITHIN_M: Cell<usize> = const { Cell::new(0) };
+        static COVERED_BY: Cell<usize> = const { Cell::new(0) };
+        static INTERSECTS: Cell<usize> = const { Cell::new(0) };
+        static PREPARE_SOURCE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        WITHIN_M.with(|c| c.set(0));
+        COVERED_BY.with(|c| c.set(0));
+        INTERSECTS.with(|c| c.set(0));
+        PREPARE_SOURCE.with(|c| c.set(0));
+    }
+
+    pub fn snapshot() -> Counts {
+        Counts {
+            within_m: WITHIN_M.with(Cell::get),
+            covered_by: COVERED_BY.with(Cell::get),
+            intersects: INTERSECTS.with(Cell::get),
+            prepare_source: PREPARE_SOURCE.with(Cell::get),
+        }
+    }
+
+    pub fn record_within_m() {
+        WITHIN_M.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn record_covered_by() {
+        COVERED_BY.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn record_intersects() {
+        INTERSECTS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn record_prepare_source() {
+        PREPARE_SOURCE.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+mod find_nearby_tests {
+    use super::*;
+    use openskidata_format::run::RunProperties;
+    use openskidata_format::ski_area::{SkiAreaProperties, SkiAreaSummaryProperties};
+    use openskidata_format::{RunDifficultyConvention, RunUse};
+
+    fn make_run(
+        id: &str,
+        lng: f64,
+        lat: f64,
+        uses: Vec<RunUse>,
+        site_ski_areas: Vec<String>,
+    ) -> RunIn {
+        let geometry = Geometry::LineString(vec![[lng, lat], [lng + 0.001, lat + 0.001]]);
+        let viewport_hint = hint_for(&[(&geometry, None)]);
+        RunIn {
+            geometry,
+            elevations: None,
+            properties: RunProperties {
+                feature_type: FeatureType::Run,
+                id: id.to_owned(),
+                name: None,
+                uses,
+                description: None,
+                reference: None,
+                status: Status::Operating,
+                difficulty: None,
+                difficulty_convention: RunDifficultyConvention::Europe,
+                oneway: None,
+                lit: None,
+                gladed: None,
+                patrolled: None,
+                snowmaking: None,
+                snowfarming: None,
+                tunnel: None,
+                grooming: None,
+                elevation_profile: None,
+                ski_areas: Vec::new(),
+                sources: Vec::new(),
+                websites: Vec::new(),
+                wikidata_id: None,
+                places: Vec::new(),
+                viewport_hint,
+            },
+            site_ski_areas,
+        }
+    }
+
+    fn make_ski_area(id: &str, geometry: Geometry) -> SkiAreaIn {
+        let viewport_hint = hint_for(&[(&geometry, None)]);
+        SkiAreaIn {
+            geometry,
+            properties: SkiAreaProperties {
+                summary: SkiAreaSummaryProperties {
+                    feature_type: FeatureType::SkiArea,
+                    id: id.to_owned(),
+                    name: Some(id.to_owned()),
+                    activities: vec![SkiAreaActivity::Downhill],
+                    status: Some(Status::Operating),
+                },
+                sources: vec![Source {
+                    source_type: SourceType::Openstreetmap,
+                    id: id.to_owned(),
+                }],
+                statistics: None,
+                run_convention: RunDifficultyConvention::Europe,
+                websites: Vec::new(),
+                wikidata_id: None,
+                places: Vec::new(),
+                viewport_hint,
+            },
+        }
+    }
+
+    #[test]
+    fn non_spatial_filters_short_circuit_before_spatial_predicates() {
+        // Place runs at the exact same coordinates, all failing different non-spatial filters.
+        let mut engine = Engine::load(ClusterInput {
+            runs: vec![
+                // Wrong activity (nordic vs downhill)
+                make_run("r-nordic", 10.0, 47.0, vec![RunUse::Nordic], vec![]),
+                // Already assigned to another ski area (excluded when exclude_assigned = true)
+                make_run(
+                    "r-assigned",
+                    10.0,
+                    47.0,
+                    vec![RunUse::Downhill],
+                    vec!["other-area".into()],
+                ),
+                // Already in the querying ski area
+                make_run(
+                    "r-same-area",
+                    10.0,
+                    47.0,
+                    vec![RunUse::Downhill],
+                    vec!["area-1".into()],
+                ),
+            ],
+            ..ClusterInput::default()
+        });
+        // Mark an additional run as partial match and another as only_in_ski_area_polygon.
+        let extra = engine.objects.len();
+        engine.insert(Obj {
+            key: "r-partial".into(),
+            alive: true,
+            geometry: Geometry::Point([10.0, 47.0]),
+            elevations: None,
+            ski_areas: Vec::new(),
+            activities: vec![SkiAreaActivity::Downhill],
+            is_in_ski_area_polygon: false,
+            is_in_ski_area_site: false,
+            only_in_ski_area_polygon: false,
+            is_partial_ski_area_match: true,
+            site_ski_areas: Vec::new(),
+            is_basis_for_new_ski_area: false,
+            payload: Payload::Run {
+                properties: make_run("r-partial", 10.0, 47.0, vec![RunUse::Downhill], vec![])
+                    .properties,
+                difficulty: None,
+                snowmaking: None,
+                snowfarming: None,
+            },
+        });
+        engine.insert(Obj {
+            key: "r-poly-only".into(),
+            alive: true,
+            geometry: Geometry::Point([10.0, 47.0]),
+            elevations: None,
+            ski_areas: Vec::new(),
+            activities: vec![SkiAreaActivity::Downhill],
+            is_in_ski_area_polygon: false,
+            is_in_ski_area_site: false,
+            only_in_ski_area_polygon: true,
+            is_partial_ski_area_match: false,
+            site_ski_areas: Vec::new(),
+            is_basis_for_new_ski_area: false,
+            payload: Payload::Run {
+                properties: make_run("r-poly-only", 10.0, 47.0, vec![RunUse::Downhill], vec![])
+                    .properties,
+                difficulty: None,
+                snowmaking: None,
+                snowfarming: None,
+            },
+        });
+        engine.rebuild_index();
+        assert!(extra < engine.objects.len());
+
+        let source = Geometry::Point([10.0, 47.0]);
+        let ctx = Context {
+            id: "area-1".into(),
+            activities: vec![SkiAreaActivity::Downhill],
+            search_type: SearchType::Intersects,
+            search_polygon: None,
+            is_fixed_search_area: false,
+            exclude_assigned: true,
+            exclude_partial_ski_area_matches: true,
+            buffer_km: Some(0.5),
+        };
+
+        test_counters::reset();
+        let found = engine.find_nearby(&[&source], &ctx, &mut HashSet::new());
+        let counts = test_counters::snapshot();
+        assert!(found.is_empty());
+        assert_eq!(
+            counts.within_m, 0,
+            "ineligible candidates must not invoke within_m"
+        );
+    }
+
+    #[test]
+    fn planar_find_nearby_prepares_each_source_at_most_once() {
+        let mut runs = Vec::new();
+        for i in 0..25 {
+            runs.push(make_run(
+                &format!("r-{i:02}"),
+                10.001 + (i as f64) * 0.0002,
+                47.001 + (i as f64) * 0.0002,
+                vec![RunUse::Downhill],
+                vec![],
+            ));
+        }
+        let engine = Engine::load(ClusterInput {
+            runs,
+            ..ClusterInput::default()
+        });
+
+        let poly_with_hits = Geometry::Polygon(vec![vec![
+            [10.0, 47.0],
+            [10.02, 47.0],
+            [10.02, 47.02],
+            [10.0, 47.02],
+            [10.0, 47.0],
+        ]]);
+        let poly_empty = Geometry::Polygon(vec![vec![
+            [11.0, 48.0],
+            [11.02, 48.0],
+            [11.02, 48.02],
+            [11.0, 48.02],
+            [11.0, 48.0],
+        ]]);
+
+        let ctx = Context {
+            id: "area-1".into(),
+            activities: vec![SkiAreaActivity::Downhill],
+            search_type: SearchType::Contains,
+            search_polygon: None,
+            is_fixed_search_area: true,
+            exclude_assigned: false,
+            exclude_partial_ski_area_matches: false,
+            buffer_km: None,
+        };
+
+        test_counters::reset();
+        let found = engine.find_nearby(&[&poly_with_hits, &poly_empty], &ctx, &mut HashSet::new());
+        let counts = test_counters::snapshot();
+        assert_eq!(found.len(), 25);
+        assert_eq!(
+            counts.prepare_source, 1,
+            "only the source with eligible R-tree hits should be prepared, and only once"
+        );
+        assert_eq!(counts.covered_by, 25);
+    }
+
+    #[test]
+    fn dense_multi_source_resort_avoids_quadratic_cross_product() {
+        // Build a large resort with M = 100 well-separated 20-vertex member runs (each ~2.2 km
+        // apart, > 2 * 500 m so their expanded R-tree envelopes do not overlap), plus one
+        // unassigned candidate run within ~55 m of each member run.
+        // The old O(M x K) cross-product would evaluate ~M * M / 2 = 5,000+ within_m calls
+        // against non-matching sources (plus checking already-assigned members). Per-source
+        // pairing with non-spatial filter short-circuiting evaluates only M = 100 calls.
+        const M: usize = 100;
+        let polyline = |lng: f64, lat: f64| {
+            Geometry::LineString(
+                (0..20)
+                    .map(|k| [lng + (k as f64) * 0.0001, lat + (k as f64) * 0.0001])
+                    .collect(),
+            )
+        };
+        let mut runs = Vec::with_capacity(M * 2);
+        for i in 0..M {
+            let lng = 10.0 + (i as f64) * 0.03; // ~2.2 km spacing at lat 47
+            let mut member = make_run(
+                &format!("member-{i:03}"),
+                lng,
+                47.0,
+                vec![RunUse::Downhill],
+                vec!["mega-resort".into()],
+            );
+            member.geometry = polyline(lng, 47.0);
+            runs.push(member);
+
+            let mut cand = make_run(
+                &format!("cand-{i:03}"),
+                lng,
+                47.0005, // ~55 m north of member-i
+                vec![RunUse::Downhill],
+                vec![],
+            );
+            cand.geometry = polyline(lng, 47.0005);
+            runs.push(cand);
+        }
+
+        let engine = Engine::load(ClusterInput {
+            ski_areas: vec![make_ski_area("mega-resort", Geometry::Point([10.0, 47.0]))],
+            runs,
+            ..ClusterInput::default()
+        });
+
+        let ski_area_idx = engine.by_key["mega-resort"];
+        let sources = engine.derived_sources(ski_area_idx);
+        assert_eq!(sources.len(), M);
+
+        let ctx = Context {
+            id: "mega-resort".into(),
+            activities: vec![SkiAreaActivity::Downhill],
+            search_type: SearchType::Intersects,
+            search_polygon: None,
+            is_fixed_search_area: false,
+            exclude_assigned: true,
+            exclude_partial_ski_area_matches: true,
+            buffer_km: Some(MAX_DISTANCE_KM),
+        };
+
+        test_counters::reset();
+        let started = std::time::Instant::now();
+        let mut visited = HashSet::new();
+        let found = engine.find_nearby(&sources, &ctx, &mut visited);
+        let paired_elapsed = started.elapsed();
+        let counts = test_counters::snapshot();
+
+        // Compare against the previous cross-product + distance_m <= metres behavior on the same
+        // R-tree candidates to verify identical results and measure predicate/time reduction.
+        let buffer_m = MAX_DISTANCE_KM * 1000.0;
+        let naive_started = std::time::Instant::now();
+        let mut naive_candidates = HashSet::new();
+        for &source in &sources {
+            let env = aabb(spatial::expand(spatial::bbox(source), buffer_m));
+            for entry in engine.tree.locate_in_envelope_intersecting(env) {
+                naive_candidates.insert(entry.index);
+            }
+        }
+        let mut naive_evals = 0usize;
+        let mut naive_found: Vec<usize> = naive_candidates
+            .into_iter()
+            .filter(|&i| {
+                let o = &engine.objects[i];
+                if !o.alive || o.is_ski_area() {
+                    return false;
+                }
+                let matched = sources.iter().any(|s| {
+                    naive_evals += 1;
+                    spatial::distance_m(&o.geometry, s) <= buffer_m
+                });
+                matched
+                    && !o.ski_areas.contains(&ctx.id)
+                    && !(ctx.exclude_assigned && !o.ski_areas.is_empty())
+            })
+            .collect();
+        naive_found.sort_by(|&a, &b| engine.objects[a].key.cmp(&engine.objects[b].key));
+        let naive_elapsed = naive_started.elapsed();
+
+        eprintln!(
+            "dense multi-source resort (M={M}): paired={} evals in {:?} vs naive={} evals in {:?}",
+            counts.within_m, paired_elapsed, naive_evals, naive_elapsed
+        );
+
+        assert_eq!(found, naive_found);
+        assert_eq!(found.len(), M);
+        for pair in found.windows(2) {
+            assert!(engine.objects[pair[0]].key < engine.objects[pair[1]].key);
+        }
+        assert_eq!(visited.len(), M);
+        assert_eq!(
+            counts.within_m, M,
+            "expected exactly {M} paired within_m evaluations (not O(M^2)), got {}",
+            counts.within_m
+        );
+        assert!(
+            counts.within_m * 10 < naive_evals,
+            "expected >10x fewer predicate evaluations: paired={}, naive={}",
+            counts.within_m,
+            naive_evals
         );
     }
 }

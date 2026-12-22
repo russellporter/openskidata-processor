@@ -175,34 +175,68 @@ fn in_polygon(p: P, rings: &[Vec<P>]) -> bool {
     inside
 }
 
+struct TangentPlane {
+    lng0: f64,
+    lat0: f64,
+    kx: f64,
+    ky: f64,
+}
+
+impl TangentPlane {
+    fn for_bboxes(ba: BBox, bb: BBox) -> Self {
+        let lat0 = (ba[1] + ba[3] + bb[1] + bb[3]) / 4.0;
+        let lng0 = (ba[0] + ba[2] + bb[0] + bb[2]) / 4.0;
+        let (kx, ky) = metres_per_degree(lat0);
+        Self { lng0, lat0, kx, ky }
+    }
+
+    fn project(&self, p: Position) -> P {
+        P {
+            x: (p[0] - self.lng0) * self.kx,
+            y: (p[1] - self.lat0) * self.ky,
+        }
+    }
+
+    /// Strict lower bound on the projected distance between any point in `ba` and any point in
+    /// `bb` on this tangent plane.
+    fn bbox_exceeds(&self, ba: BBox, bb: BBox, metres: f64) -> bool {
+        let ax_min = (ba[0] - self.lng0) * self.kx;
+        let ax_max = (ba[2] - self.lng0) * self.kx;
+        let ay_min = (ba[1] - self.lat0) * self.ky;
+        let ay_max = (ba[3] - self.lat0) * self.ky;
+        let bx_min = (bb[0] - self.lng0) * self.kx;
+        let bx_max = (bb[2] - self.lng0) * self.kx;
+        let by_min = (bb[1] - self.lat0) * self.ky;
+        let by_max = (bb[3] - self.lat0) * self.ky;
+        let dx = (ax_min - bx_max).max(bx_min - ax_max).max(0.0);
+        let dy = (ay_min - by_max).max(by_min - ay_max).max(0.0);
+        dx > metres || dy > metres || (dx * dx + dy * dy).sqrt() > metres
+    }
+}
+
+fn any_vertex_in_polygons(s: &Shape, polygons: &[Vec<Vec<P>>]) -> bool {
+    for polygon in polygons {
+        if s.points.iter().any(|&p| in_polygon(p, polygon))
+            || s.segments
+                .iter()
+                .any(|&(p, q)| in_polygon(p, polygon) || in_polygon(q, polygon))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The minimum distance in metres between two geometries; zero if they intersect.
 pub fn distance_m(a: &Geometry, b: &Geometry) -> f64 {
     let (ba, bb) = (bbox(a), bbox(b));
-    let lat0 = (ba[1] + ba[3] + bb[1] + bb[3]) / 4.0;
-    let lng0 = (ba[0] + ba[2] + bb[0] + bb[2]) / 4.0;
-    let (kx, ky) = metres_per_degree(lat0);
-    let project = move |p: Position| P {
-        x: (p[0] - lng0) * kx,
-        y: (p[1] - lat0) * ky,
-    };
+    let plane = TangentPlane::for_bboxes(ba, bb);
+    let project = |p: Position| plane.project(p);
     let (sa, sb) = (shape(a, &project), shape(b, &project));
 
     // Containment: a vertex of one inside a polygon of the other.
-    let vertices = |s: &Shape| -> Vec<P> {
-        let mut v = s.points.clone();
-        v.extend(s.segments.iter().map(|&(p, _)| p));
-        v.extend(s.segments.iter().map(|&(_, q)| q));
-        v
-    };
-    for polygon in &sb.polygons {
-        if vertices(&sa).into_iter().any(|p| in_polygon(p, polygon)) {
-            return 0.0;
-        }
-    }
-    for polygon in &sa.polygons {
-        if vertices(&sb).into_iter().any(|p| in_polygon(p, polygon)) {
-            return 0.0;
-        }
+    if any_vertex_in_polygons(&sa, &sb.polygons) || any_vertex_in_polygons(&sb, &sa.polygons) {
+        return 0.0;
     }
 
     let mut best = f64::INFINITY;
@@ -236,7 +270,64 @@ pub fn distance_m(a: &Geometry, b: &Geometry) -> f64 {
 
 /// `ST_DWithin(geography(a), geography(b), metres)`.
 pub fn within_m(a: &Geometry, b: &Geometry, metres: f64) -> bool {
-    distance_m(a, b) <= metres
+    if metres < 0.0 || metres.is_nan() {
+        return false;
+    }
+    let (ba, bb) = (bbox(a), bbox(b));
+    let plane = TangentPlane::for_bboxes(ba, bb);
+    if plane.bbox_exceeds(ba, bb, metres) {
+        return false;
+    }
+    let project = |p: Position| plane.project(p);
+    let (sa, sb) = (shape(a, &project), shape(b, &project));
+
+    if any_vertex_in_polygons(&sa, &sb.polygons) || any_vertex_in_polygons(&sb, &sa.polygons) {
+        return true;
+    }
+
+    let threshold_sq = metres * metres;
+    let mut best = f64::INFINITY;
+    for &(a1, a2) in &sa.segments {
+        for &(b1, b2) in &sb.segments {
+            if segments_cross_or_touch(a1, a2, b1, b2) {
+                return true;
+            }
+            let d_sq = point_segment_distance_sq(a1, b1, b2)
+                .min(point_segment_distance_sq(a2, b1, b2))
+                .min(point_segment_distance_sq(b1, a1, a2))
+                .min(point_segment_distance_sq(b2, a1, a2));
+            if d_sq <= threshold_sq {
+                return true;
+            }
+            best = best.min(d_sq);
+        }
+    }
+    for &p in &sa.points {
+        for &(b1, b2) in &sb.segments {
+            let d_sq = point_segment_distance_sq(p, b1, b2);
+            if d_sq <= threshold_sq {
+                return true;
+            }
+            best = best.min(d_sq);
+        }
+        for &q in &sb.points {
+            let d_sq = (p.x - q.x).powi(2) + (p.y - q.y).powi(2);
+            if d_sq <= threshold_sq {
+                return true;
+            }
+            best = best.min(d_sq);
+        }
+    }
+    for &q in &sb.points {
+        for &(a1, a2) in &sa.segments {
+            let d_sq = point_segment_distance_sq(q, a1, a2);
+            if d_sq <= threshold_sq {
+                return true;
+            }
+            best = best.min(d_sq);
+        }
+    }
+    best.sqrt() <= metres
 }
 
 /// The area of a polygon on the ellipsoid, in square metres; zero for anything else.
@@ -291,14 +382,38 @@ pub fn to_geo(geometry: &Geometry) -> GeoGeometry<f64> {
     }
 }
 
+/// A geometry pre-converted to `geo` so repeated planar predicate checks against the same source
+/// geometry convert the source only once.
+pub struct PreparedGeometry {
+    geo: GeoGeometry<f64>,
+}
+
+impl PreparedGeometry {
+    pub fn new(geometry: &Geometry) -> Self {
+        Self {
+            geo: to_geo(geometry),
+        }
+    }
+
+    /// `ST_Intersects(a, self)`.
+    pub fn intersects(&self, a: &Geometry) -> bool {
+        to_geo(a).intersects(&self.geo)
+    }
+
+    /// `ST_CoveredBy(a, self)`: no point of `a` is outside `self`.
+    pub fn covered_by(&self, a: &Geometry) -> bool {
+        to_geo(a).relate(&self.geo).is_coveredby()
+    }
+}
+
 /// `ST_Intersects(a, b)`.
 pub fn intersects(a: &Geometry, b: &Geometry) -> bool {
-    to_geo(a).intersects(&to_geo(b))
+    PreparedGeometry::new(b).intersects(a)
 }
 
 /// `ST_CoveredBy(a, b)`: no point of `a` is outside `b`.
 pub fn covered_by(a: &Geometry, b: &Geometry) -> bool {
-    to_geo(a).relate(&to_geo(b)).is_coveredby()
+    PreparedGeometry::new(b).covered_by(a)
 }
 
 /// `ST_Covers(a, b)`.
@@ -519,6 +634,134 @@ mod tests {
         assert!(!covered_by(&across, &square));
         assert!(intersects(&across, &square));
         assert!(covers(&square, &inside));
+
+        let prepared = PreparedGeometry::new(&square);
+        assert!(prepared.covered_by(&inside));
+        assert!(!prepared.covered_by(&across));
+        assert!(prepared.intersects(&across));
+        assert!(prepared.intersects(&inside));
+    }
+
+    #[test]
+    fn within_m_matches_distance_m_on_boundaries_holes_crossings_and_separated_polygons() {
+        let assert_parity = |label: &str, a: &Geometry, b: &Geometry, thresholds: &[f64]| {
+            let d = distance_m(a, b);
+            for &m in thresholds {
+                assert_eq!(
+                    within_m(a, b, m),
+                    d <= m,
+                    "{label}: within_m({m}) disagreed with distance_m() = {d}"
+                );
+            }
+            if d.is_finite() {
+                for delta in [-1e-6, -1e-9, 0.0, 1e-9, 1e-6] {
+                    let m = d + delta;
+                    assert_eq!(
+                        within_m(a, b, m),
+                        d <= m,
+                        "{label}: boundary within_m({m}) disagreed with distance_m() = {d}"
+                    );
+                }
+            }
+        };
+
+        // 1. Point to line boundary cases (~111 m).
+        let line = Geometry::LineString(vec![[11.0, 47.0], [11.01, 47.0]]);
+        let point = Geometry::Point([11.005, 47.001]);
+        assert_parity(
+            "point-line",
+            &point,
+            &line,
+            &[-1.0, 0.0, 50.0, 110.0, 112.0, 500.0, f64::NAN],
+        );
+
+        // 2. Polygon with hole: point inside hole vs inside ring vs outside.
+        let donut = Geometry::Polygon(vec![
+            vec![
+                [10.0, 47.0],
+                [10.04, 47.0],
+                [10.04, 47.04],
+                [10.0, 47.04],
+                [10.0, 47.0],
+            ],
+            vec![
+                [10.01, 47.01],
+                [10.03, 47.01],
+                [10.03, 47.03],
+                [10.01, 47.03],
+                [10.01, 47.01],
+            ],
+        ]);
+        let in_hole = Geometry::Point([10.02, 47.02]);
+        let in_ring = Geometry::Point([10.005, 47.005]);
+        let outside = Geometry::Point([10.05, 47.02]);
+        assert_parity(
+            "point-in-hole",
+            &in_hole,
+            &donut,
+            &[-1.0, 0.0, 500.0, 1000.0, 2000.0],
+        );
+        assert_parity("point-in-ring", &in_ring, &donut, &[-1.0, 0.0, 1.0]);
+        assert_parity(
+            "point-outside-donut",
+            &outside,
+            &donut,
+            &[0.0, 500.0, 1000.0, 2000.0],
+        );
+
+        // 3. Crossing and touching lines (distance 0).
+        let cross_a = Geometry::LineString(vec![[11.0, 47.0], [11.01, 47.01]]);
+        let cross_b = Geometry::LineString(vec![[11.0, 47.01], [11.01, 47.0]]);
+        let touch_b = Geometry::LineString(vec![[11.01, 47.01], [11.02, 47.01]]);
+        assert_parity("crossing-lines", &cross_a, &cross_b, &[-1.0, 0.0, 1.0]);
+        assert_parity("touching-lines", &cross_a, &touch_b, &[-1.0, 0.0, 1.0]);
+
+        // 4. Separated polygons: far apart (bbox rejects) and diagonally separated L-shapes
+        //    (overlapping bboxes, non-zero actual distance).
+        let poly_a = Geometry::Polygon(vec![vec![
+            [10.0, 47.0],
+            [10.005, 47.0],
+            [10.005, 47.005],
+            [10.0, 47.005],
+            [10.0, 47.0],
+        ]]);
+        let poly_far = Geometry::Polygon(vec![vec![
+            [10.02, 47.02],
+            [10.025, 47.02],
+            [10.025, 47.025],
+            [10.02, 47.025],
+            [10.02, 47.02],
+        ]]);
+        assert_parity(
+            "separated-polygons-far",
+            &poly_a,
+            &poly_far,
+            &[0.0, 500.0, 1000.0, 2000.0, 5000.0],
+        );
+
+        // L-shaped polygon whose bbox contains `inner_box`, but whose actual geometry does not.
+        let l_shape = Geometry::Polygon(vec![vec![
+            [10.0, 47.0],
+            [10.02, 47.0],
+            [10.02, 47.004],
+            [10.004, 47.004],
+            [10.004, 47.02],
+            [10.0, 47.02],
+            [10.0, 47.0],
+        ]]);
+        let inner_box = Geometry::Polygon(vec![vec![
+            [10.01, 47.01],
+            [10.018, 47.01],
+            [10.018, 47.018],
+            [10.01, 47.018],
+            [10.01, 47.01],
+        ]]);
+        assert_parity(
+            "separated-polygons-overlapping-bbox",
+            &l_shape,
+            &inner_box,
+            &[0.0, 100.0, 500.0, 1000.0, 2000.0],
+        );
     }
 
     #[test]
