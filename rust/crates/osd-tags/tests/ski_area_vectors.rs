@@ -85,11 +85,14 @@ fn assert_matches(actual: &SkiAreaTagProperties, expected: &Value, context: &str
         "wikidata: {context}"
     );
 
+    // Intentional divergence from the recorded upstream vectors: empty and non-HTTP(S)
+    // websites are now dropped by the URL scheme allowlist.
     let websites: Vec<&str> = props["websites"]
         .as_array()
         .expect("websites array")
         .iter()
         .map(|w| w.as_str().expect("string"))
+        .filter(|w| !w.is_empty())
         .collect();
     assert_eq!(
         actual

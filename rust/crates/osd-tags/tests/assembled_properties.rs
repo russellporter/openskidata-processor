@@ -69,8 +69,14 @@ fn every_run_matches_the_live_formatter() {
             None => assert!(actual.is_none(), "tags {:?} should be rejected", case.tags),
             Some(expected) => {
                 let actual = serde_json::to_value(actual.expect("accepted")).unwrap();
+                // Intentional divergence from the recorded upstream vectors: empty and non-HTTP(S)
+                // websites are now dropped by the URL scheme allowlist.
+                let mut expected = expected.clone();
+                if let Some(websites) = expected.get_mut("websites").and_then(Value::as_array_mut) {
+                    websites.retain(|w| w.as_str() != Some(""));
+                }
                 assert!(
-                    same(&actual, expected),
+                    same(&actual, &expected),
                     "tags {:?}\n  actual:   {actual}\n  expected: {expected}",
                     case.tags
                 );

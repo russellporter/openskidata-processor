@@ -227,6 +227,36 @@ fn round_statistics(rows: &Value, ddl: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Drops empty-string entries from the `websites` JSON column of a recorded upstream dump.
+///
+/// Intentional divergence from the recorded upstream scenes: empty and non-HTTP(S) websites
+/// are now dropped by the URL scheme allowlist in `osd-tags`.
+fn without_empty_websites_column(rows: &Value, ddl: &str) -> Value {
+    let Some(index) = ddl
+        .lines()
+        .filter(|l| l.starts_with("  \""))
+        .position(|l| l.trim_start().starts_with("\"websites\""))
+    else {
+        return rows.clone();
+    };
+    Value::Array(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut row = row.as_array().unwrap().clone();
+                if let Some(text) = row[index].as_str()
+                    && let Ok(mut websites) = serde_json::from_str::<Vec<String>>(text)
+                {
+                    websites.retain(|w| !w.is_empty());
+                    row[index] = json!(serde_json::to_string(&websites).unwrap());
+                }
+                Value::Array(row)
+            })
+            .collect(),
+    )
+}
+
 /// Drops the columns and rows this port intentionally does not reproduce.
 fn comparable(table: &str, rows: &Value, ddl: &str) -> Value {
     let rows = &round_statistics(rows, ddl);
@@ -331,6 +361,7 @@ fn verify(
     layers: &Layers<'_>,
     properties: &Properties,
     want: &Dump,
+    strip_empty_websites: bool,
 ) -> Vec<String> {
     let path = temp_path(label, n);
     write_geopackage(&path, layers).unwrap();
@@ -377,9 +408,14 @@ fn verify(
             .iter()
             .find(|o| o.name == *table)
             .map_or("", |o| o.sql.as_str());
+        let expected = if strip_empty_websites {
+            without_empty_websites_column(expected, ddl)
+        } else {
+            expected.clone()
+        };
         let (g, w) = (
             comparable(table, rows, ddl),
-            comparable(table, expected, ddl),
+            comparable(table, &expected, ddl),
         );
         if same(&g, &w) || (table.starts_with("rtree_") && rtrees_agree(&g, &w)) {
             continue;
@@ -500,6 +536,7 @@ fn every_recorded_geopackage_is_reproduced() {
             },
             &properties,
             &scene.expected,
+            true,
         ));
     }
     assert_no_problems(failures);
@@ -592,6 +629,7 @@ fn synthetic_properties_are_written_like_upstream() {
                 spots: properties(&f.spots),
             },
             &set.expected,
+            false,
         ));
     }
     assert_no_problems(failures);
