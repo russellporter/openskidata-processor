@@ -29,7 +29,9 @@ use openskidata_format::{
 };
 use osd_cluster::spatial;
 use osd_cluster::station_buildings::StationBuildingIn;
-use osd_normalize::normalize::{RunInput, RunOutput, line_viewport_hint, normalize_runs};
+use osd_normalize::normalize::{
+    RunInput, RunOutput, line_viewport_hint, normalize_runs_partitioned,
+};
 use osd_normalize::topology::InputGeometry;
 use osd_osm::element::{Feature, Geometry, MemberType, Position, Relation};
 use osd_osm::validity::is_valid;
@@ -565,7 +567,7 @@ pub fn format_all_owned(input: FormatInput) -> Result<Formatted> {
         ));
     }
 
-    // Runs, normalized as one topology.
+    // Runs, normalized one connected component at a time, with the output of one topology.
     let formatted_runs: Vec<Vec<_>> = input
         .runs
         .into_par_iter()
@@ -579,7 +581,7 @@ pub fn format_all_owned(input: FormatInput) -> Result<Formatted> {
             properties,
         })
         .collect();
-    let normalized = normalize_runs(&inputs, &line_viewport_hint)?;
+    let normalized = normalize_runs_partitioned(&inputs, &line_viewport_hint)?;
     out.runs = normalized.into_par_iter().map(run_out).collect();
 
     // Lifts.

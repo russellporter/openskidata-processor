@@ -13,8 +13,8 @@ thiserror.workspace = true
 rayon.workspace = true
 openskidata-format.workspace = true
 osd-tags.workspace = true
-serde_json.workspace = true
 osd-store.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+serde_json.workspace = true
