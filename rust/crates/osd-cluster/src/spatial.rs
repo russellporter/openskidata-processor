@@ -197,9 +197,11 @@ impl TangentPlane {
         }
     }
 
-    /// Strict lower bound on the projected distance between any point in `ba` and any point in
-    /// `bb` on this tangent plane.
+    /// Whether the boxes alone put every point of `ba` more than `metres` from every point of
+    /// `bb` on this tangent plane. The threshold is widened by far more than the rounding error
+    /// of the exact test, so that a pair at the threshold is always left to that test.
     fn bbox_exceeds(&self, ba: BBox, bb: BBox, metres: f64) -> bool {
+        let metres = metres + 1e-6;
         let ax_min = (ba[0] - self.lng0) * self.kx;
         let ax_max = (ba[2] - self.lng0) * self.kx;
         let ay_min = (ba[1] - self.lat0) * self.ky;
@@ -674,6 +676,16 @@ mod tests {
             &line,
             &[-1.0, 0.0, 50.0, 110.0, 112.0, 500.0, f64::NAN],
         );
+
+        // The nearest vertices are also the nearest corners of the boxes, so the box distance
+        // equals the exact distance up to rounding.
+        let corner = Geometry::Point([9.989647337201733, 47.00384888347756]);
+        let zigzag = Geometry::LineString(vec![
+            [10.000611153418086, 47.00041853819356],
+            [9.991923316192315, 47.00133837961385],
+            [9.99964029817239, 46.99431784903305],
+        ]);
+        assert_parity("box-corner", &corner, &zigzag, &[0.0, 328.0, 329.0]);
 
         // 2. Polygon with hole: point inside hole vs inside ring vs outside.
         let donut = Geometry::Polygon(vec![
