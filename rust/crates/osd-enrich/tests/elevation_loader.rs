@@ -147,3 +147,77 @@ fn every_recorded_elevation_lookup_is_reproduced() {
     }
     assert!(compared > 15_000, "{compared}");
 }
+
+#[test]
+fn preload_elevations_batches_deduplicates_and_isolates_failures() {
+    use osd_enrich::elevation::{ElevationSource, Lookup};
+    use std::sync::Mutex;
+
+    struct ScriptedSource {
+        poison_cell: u64,
+        batches: Mutex<Vec<Vec<u64>>>,
+    }
+
+    impl ElevationSource for ScriptedSource {
+        fn fetch(&self, coordinates: &[[f64; 2]]) -> Result<Vec<Lookup>, String> {
+            let cells: Vec<u64> = coordinates
+                .iter()
+                .map(|&[lat, lng]| geohash::encode(lat, lng, 10))
+                .collect();
+            self.batches.lock().unwrap().push(cells.clone());
+            if cells.contains(&self.poison_cell) {
+                return Err("chunk failure".to_owned());
+            }
+            Ok(cells
+                .iter()
+                .map(|&cell| Ok(Some(1000.0 + (cell % 500) as f64)))
+                .collect())
+        }
+    }
+
+    // 5 distinct coordinates (with duplicates interleaved) at batch_size = 2 => 3 chunks:
+    // chunk 0: [p0, p1] (ok)
+    // chunk 1: [p2, p3] (p2 is poisoned => whole chunk fails, neither p2 nor p3 cached/memoized)
+    // chunk 2: [p4]     (ok despite chunk 1 failing)
+    let p0 = [7.000, 46.000];
+    let p1 = [7.001, 46.000];
+    let p2 = [7.002, 46.000];
+    let p3 = [7.003, 46.000];
+    let p4 = [7.004, 46.000];
+    let c0 = geohash::encode(p0[1], p0[0], 10);
+    let c1 = geohash::encode(p1[1], p1[0], 10);
+    let c2 = geohash::encode(p2[1], p2[0], 10);
+    let c3 = geohash::encode(p3[1], p3[0], 10);
+    let c4 = geohash::encode(p4[1], p4[0], 10);
+
+    let source = ScriptedSource {
+        poison_cell: c2,
+        batches: Mutex::new(Vec::new()),
+    };
+    let cache = CacheStore::open_in_memory().unwrap();
+    let loader = ElevationLoader::new(&source, &cache, 2);
+
+    loader.preload_elevations(&[p0, p1, p0, p2, p3, p1, p4, p4]);
+
+    {
+        let batches = source.batches.lock().unwrap();
+        assert_eq!(
+            *batches,
+            vec![vec![c0, c1], vec![c2, c3], vec![c4]],
+            "cells must be deduplicated in first-seen order and chunked by batch_size"
+        );
+    }
+
+    // Chunk 0 and Chunk 2 are memoized: loading them issues zero extra fetches.
+    assert!(loader.load_elevations(&[p0, p1, p4]).is_ok());
+    assert_eq!(source.batches.lock().unwrap().len(), 3);
+
+    // Chunk 1 failed: p3 was neither cached nor memoized, so loading p3 alone succeeds via retry.
+    assert!(
+        cache.get_elevation_many(&[c2, c3], 0, 0).unwrap() == vec![None, None],
+        "failed chunk cells must not be cached"
+    );
+    assert!(loader.load_elevations(&[p3]).is_ok());
+    assert_eq!(source.batches.lock().unwrap().len(), 4);
+    assert_eq!(source.batches.lock().unwrap()[3], vec![c3]);
+}

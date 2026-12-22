@@ -38,6 +38,7 @@ use crate::elevation::{ElevationSource, Lookup};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -378,6 +379,18 @@ impl TileDiskCache {
         self.insert_missing(tile_key(z, x, y));
     }
 
+    /// Marks a cached tile as most recently used without reading its file from disk.
+    /// Returns `true` if the tile is present in the disk cache index.
+    pub fn touch_if_present(&mut self, z: u32, x: i64, y: i64) -> bool {
+        let key = tile_key(z, x, y);
+        if self.last_use.contains_key(&key) {
+            self.touch(key);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The cached tile, which becomes the most recently used; `None` if it is not cached or its
     /// file has gone.
     pub fn get(&mut self, z: u32, x: i64, y: i64) -> Option<Vec<u8>> {
@@ -465,9 +478,69 @@ pub struct TerrainTileConfig {
     pub zooms: Vec<u32>,
 }
 
+/// Default capacity of the in-memory decoded tile LRU cache (~96 MiB for 512x512 RGB tiles).
+pub const DEFAULT_DECODED_TILE_CACHE_CAPACITY: usize = 128;
+
+type DecodedTileKey = (u32, i64, i64);
+
+/// Bounded least-recently-used cache of decoded terrain tiles in memory.
+struct DecodedTileLru {
+    capacity: usize,
+    entries: HashMap<DecodedTileKey, (u64, Arc<DecodedTile>)>,
+    order: BTreeMap<u64, DecodedTileKey>,
+    tick: u64,
+}
+
+impl DecodedTileLru {
+    fn new(capacity: usize) -> Self {
+        DecodedTileLru {
+            capacity,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: DecodedTileKey) -> Option<Arc<DecodedTile>> {
+        let (old_tick, tile) = self.entries.get_mut(&key)?;
+        self.order.remove(old_tick);
+        self.tick += 1;
+        *old_tick = self.tick;
+        self.order.insert(self.tick, key);
+        Some(Arc::clone(tile))
+    }
+
+    fn insert(&mut self, key: DecodedTileKey, tile: Arc<DecodedTile>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some((old_tick, _)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+        } else {
+            while self.entries.len() >= self.capacity {
+                let Some((_, oldest)) = self.order.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick += 1;
+        self.order.insert(self.tick, key);
+        self.entries.insert(key, (self.tick, tile));
+    }
+
+    fn remove(&mut self, key: DecodedTileKey) {
+        if let Some((old_tick, _)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+        }
+    }
+}
+
 pub struct TerrainTileSource {
     config: TerrainTileConfig,
     cache: Mutex<TileDiskCache>,
+    decoded_cache: Mutex<DecodedTileLru>,
+    decode_count: AtomicUsize,
     client: reqwest::blocking::Client,
 }
 
@@ -478,25 +551,41 @@ enum Fetched {
     Tile(Arc<DecodedTile>),
 }
 
-/// Phase one of a batch: what the cache knew.
+/// Phase one of a batch: what the caches knew.
 enum Plan {
     Missing,
+    Decoded(Arc<DecodedTile>),
     Cached(Vec<u8>),
     Network,
 }
 
 impl TerrainTileSource {
     pub fn new(config: TerrainTileConfig) -> std::io::Result<Self> {
+        Self::with_decoded_cache_capacity(config, DEFAULT_DECODED_TILE_CACHE_CAPACITY)
+    }
+
+    pub fn with_decoded_cache_capacity(
+        config: TerrainTileConfig,
+        decoded_cache_capacity: usize,
+    ) -> std::io::Result<Self> {
         let cache = TileDiskCache::open(&config.cache_dir, config.cache_max_tiles)?;
+        let capacity = decoded_cache_capacity.min(config.cache_max_tiles);
         Ok(TerrainTileSource {
             config,
             cache: Mutex::new(cache),
+            decoded_cache: Mutex::new(DecodedTileLru::new(capacity)),
+            decode_count: AtomicUsize::new(0),
             client: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(120))
                 .user_agent(USER_AGENT)
                 .build()
                 .expect("a plain HTTP client"),
         })
+    }
+
+    /// Number of terrain tile images decoded by this source.
+    pub fn decode_count(&self) -> usize {
+        self.decode_count.load(Ordering::Relaxed)
     }
 
     /// Persists the cache index. Call when done.
@@ -526,16 +615,24 @@ impl TerrainTileSource {
         Ok(Some(response.bytes().map_err(network)?.to_vec()))
     }
 
-    /// One batch of tiles: the cache is consulted before and updated after, in order; the
+    /// One batch of tiles: the caches are consulted before and updated after, in order; the
     /// network and the decoding happen at once.
     fn load_batch(&self, zoom: u32, batch: &[(i64, i64)]) -> Vec<Fetched> {
         let plans: Vec<Plan> = {
             let mut cache = self.cache.lock().unwrap();
+            let mut decoded = self.decoded_cache.lock().unwrap();
             batch
                 .iter()
                 .map(|&(x, y)| {
                     if cache.is_missing(zoom, x, y) {
                         Plan::Missing
+                    } else if let Some(tile) = decoded.get((zoom, x, y)) {
+                        if cache.touch_if_present(zoom, x, y) {
+                            Plan::Decoded(tile)
+                        } else {
+                            decoded.remove((zoom, x, y));
+                            Plan::Network
+                        }
                     } else if let Some(data) = cache.get(zoom, x, y) {
                         Plan::Cached(data)
                     } else {
@@ -544,6 +641,20 @@ impl TerrainTileSource {
                 })
                 .collect()
         };
+
+        if plans
+            .iter()
+            .all(|plan| matches!(plan, Plan::Missing | Plan::Decoded(_)))
+        {
+            return plans
+                .into_iter()
+                .map(|plan| match plan {
+                    Plan::Missing => Fetched::Missing,
+                    Plan::Decoded(tile) => Fetched::Tile(tile),
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
 
         type Loaded = (
             Option<Result<Option<Vec<u8>>, String>>,
@@ -555,12 +666,18 @@ impl TerrainTileSource {
                 .zip(&plans)
                 .map(|(&(x, y), plan)| {
                     scope.spawn(move || match plan {
-                        Plan::Missing => (None, None),
-                        Plan::Cached(data) => (None, Some(decode_tile(data))),
+                        Plan::Missing | Plan::Decoded(_) => (None, None),
+                        Plan::Cached(data) => {
+                            self.decode_count.fetch_add(1, Ordering::Relaxed);
+                            (None, Some(decode_tile(data)))
+                        }
                         Plan::Network => {
                             let fetched = self.fetch_from_network(zoom, x, y);
                             let decoded = match &fetched {
-                                Ok(Some(data)) => Some(decode_tile(data)),
+                                Ok(Some(data)) => {
+                                    self.decode_count.fetch_add(1, Ordering::Relaxed);
+                                    Some(decode_tile(data))
+                                }
                                 _ => None,
                             };
                             (Some(fetched), decoded)
@@ -575,17 +692,28 @@ impl TerrainTileSource {
         });
 
         let mut cache = self.cache.lock().unwrap();
+        let mut decoded_cache = self.decoded_cache.lock().unwrap();
         let mut out = Vec::with_capacity(batch.len());
-        for ((&(x, y), plan), (fetched, decoded)) in batch.iter().zip(&plans).zip(loaded) {
+        for ((&(x, y), plan), (fetched, decoded)) in batch.iter().zip(plans).zip(loaded) {
             let decode_error = |e: String| format!("Failed to decode tile {zoom}/{x}/{y}: {e}");
-            let finish = |decoded: Option<Result<DecodedTile, String>>| match decoded {
-                Some(Ok(tile)) => Fetched::Tile(Arc::new(tile)),
+            let finish = |decoded: Option<Result<DecodedTile, String>>,
+                          cache_decoded: bool,
+                          decoded_cache: &mut DecodedTileLru| match decoded
+            {
+                Some(Ok(tile)) => {
+                    let arc = Arc::new(tile);
+                    if cache_decoded {
+                        decoded_cache.insert((zoom, x, y), Arc::clone(&arc));
+                    }
+                    Fetched::Tile(arc)
+                }
                 Some(Err(error)) => Fetched::Failed(decode_error(error)),
                 None => Fetched::Missing,
             };
             out.push(match plan {
                 Plan::Missing => Fetched::Missing,
-                Plan::Cached(_) => finish(decoded),
+                Plan::Decoded(tile) => Fetched::Tile(tile),
+                Plan::Cached(_) => finish(decoded, true, &mut decoded_cache),
                 Plan::Network => match fetched.expect("a network result") {
                     Err(error) => Fetched::Failed(error),
                     Ok(None) => {
@@ -593,10 +721,14 @@ impl TerrainTileSource {
                         Fetched::Missing
                     }
                     Ok(Some(data)) => {
-                        if let Err(error) = cache.set(zoom, x, y, &data) {
-                            tracing::warn!("Could not cache tile {zoom}/{x}/{y}: {error}");
-                        }
-                        finish(decoded)
+                        let cached_on_disk = match cache.set(zoom, x, y, &data) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!("Could not cache tile {zoom}/{x}/{y}: {error}");
+                                false
+                            }
+                        };
+                        finish(decoded, cached_on_disk, &mut decoded_cache)
                     }
                 },
             });

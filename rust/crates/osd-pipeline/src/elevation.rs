@@ -18,15 +18,17 @@ use crate::format::{Formatted, geometry_of_run, viewport_hint_with_elevations};
 use openskidata_format::elevation_profile::{
     ElevationProfile, extract_points_for_elevation_profile,
 };
-use osd_enrich::elevation::{ElevationLoader, geometry_elevations};
+use osd_enrich::elevation::{ElevationLoader, flat_coordinates, geometry_elevations};
 use osd_osm::element::{Geometry, Position};
 use osd_turf::Coord;
 
 /// The spacing, in metres, a run's elevation profile aims for.
 pub const ELEVATION_PROFILE_RESOLUTION: f64 = 25.0;
 
+type ProfilePlan = Option<Result<(f64, Vec<Position>), String>>;
+
 /// The profile of a line: its resolution and the points to take heights at.
-fn profile_points(geometry: &Geometry) -> Option<Result<(f64, Vec<Position>), String>> {
+fn profile_points(geometry: &Geometry) -> ProfilePlan {
     let Geometry::LineString(line) = geometry else {
         return None;
     };
@@ -45,12 +47,12 @@ struct Elevated {
     profile: Option<Option<ElevationProfile>>,
 }
 
-fn enhance(loader: &ElevationLoader<'_>, geometry: &Geometry, is_run: bool) -> Elevated {
-    let profile = if is_run {
-        profile_points(geometry)
-    } else {
-        None
-    };
+fn enhance_with_profile(
+    loader: &ElevationLoader<'_>,
+    geometry: &Geometry,
+    is_run: bool,
+    profile: ProfilePlan,
+) -> Elevated {
     let (resolution, points) = match profile {
         Some(Ok(found)) => (Some(found.0), found.1),
         Some(Err(error)) => {
@@ -94,9 +96,37 @@ fn enhance(loader: &ElevationLoader<'_>, geometry: &Geometry, is_run: bool) -> E
 
 /// Looks up and applies elevations to every run, lift and spot.
 pub fn apply_elevation(formatted: &mut Formatted, loader: &ElevationLoader<'_>) {
-    for run in &mut formatted.runs {
+    // Phase 1: compute run profile points once, collect all coordinates across runs, lifts, and
+    // spots, and batch-preload them into the loader's cache and in-memory memo.
+    let mut preload_coords: Vec<Position> = Vec::new();
+    let mut run_plans: Vec<(Geometry, ProfilePlan)> = Vec::with_capacity(formatted.runs.len());
+    for run in &formatted.runs {
         let geometry = geometry_of_run(&run.geometry);
-        let elevated = enhance(loader, &geometry, true);
+        let profile = profile_points(&geometry);
+        match &profile {
+            Some(Ok((_, points))) => {
+                preload_coords.extend(flat_coordinates(&geometry));
+                preload_coords.extend(points.iter().copied());
+            }
+            None => {
+                preload_coords.extend(flat_coordinates(&geometry));
+            }
+            Some(Err(_)) => {}
+        }
+        run_plans.push((geometry, profile));
+    }
+    for lift in &formatted.lifts {
+        preload_coords.extend(flat_coordinates(&lift.geometry));
+    }
+    for spot in &formatted.spots {
+        preload_coords.push(spot.coordinates);
+    }
+    loader.preload_elevations(&preload_coords);
+
+    // Phase 2: apply elevations, run profiles, and viewport hints from the warmed memo so
+    // per-feature error handling stays unchanged.
+    for (run, (geometry, profile)) in formatted.runs.iter_mut().zip(run_plans) {
+        let elevated = enhance_with_profile(loader, &geometry, true, profile);
         if let Some(profile) = elevated.profile {
             run.properties.elevation_profile = profile;
         }
@@ -106,7 +136,7 @@ pub fn apply_elevation(formatted: &mut Formatted, loader: &ElevationLoader<'_>) 
         }
     }
     for lift in &mut formatted.lifts {
-        let elevated = enhance(loader, &lift.geometry, false);
+        let elevated = enhance_with_profile(loader, &lift.geometry, false, None);
         if let Some(z) = elevated.elevations {
             lift.properties.viewport_hint = viewport_hint_with_elevations(&lift.geometry, &z);
             lift.elevations = Some(z);
@@ -114,7 +144,7 @@ pub fn apply_elevation(formatted: &mut Formatted, loader: &ElevationLoader<'_>) 
     }
     for spot in &mut formatted.spots {
         let geometry = Geometry::Point(spot.coordinates);
-        let elevated = enhance(loader, &geometry, false);
+        let elevated = enhance_with_profile(loader, &geometry, false, None);
         if let Some(z) = elevated.elevations {
             spot.properties.base.viewport_hint = viewport_hint_with_elevations(&geometry, &z);
             spot.elevations = Some(z);

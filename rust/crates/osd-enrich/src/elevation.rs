@@ -289,6 +289,38 @@ impl<'a> ElevationLoader<'a> {
         Ok(results)
     }
 
+    /// Preloads elevations for `coordinates` (`[longitude, latitude]`) into the cache and
+    /// in-memory memo, deduplicating unmemoized geohash cells in first-seen order and loading
+    /// them in `self.batch_size` chunks.
+    ///
+    /// Chunk failures are logged and isolated: later chunks still run, and cells in a failing
+    /// chunk are neither cached nor memoized so per-feature lookups handle them unchanged.
+    pub fn preload_elevations(&self, coordinates: &[Position]) {
+        if coordinates.is_empty() {
+            return;
+        }
+        let missing: Vec<u64> = {
+            let memo = self.memo.lock().expect("memo lock");
+            let mut seen = HashSet::new();
+            coordinates
+                .iter()
+                .map(|c| geohash::encode(c[1], c[0], ELEVATION_CELL_CHARS))
+                .filter(|c| !memo.contains_key(c) && seen.insert(*c))
+                .collect()
+        };
+        for batch in missing.chunks(self.batch_size) {
+            match self.batch_load(batch) {
+                Ok(heights) => {
+                    let mut memo = self.memo.lock().expect("memo lock");
+                    memo.extend(batch.iter().copied().zip(heights));
+                }
+                Err(error) => {
+                    tracing::warn!("elevation preload batch failed: {error}");
+                }
+            }
+        }
+    }
+
     /// `loadElevations`: the rounded elevation of each `[longitude, latitude]`, or an error if
     /// the server failed or any coordinate has no data.
     pub fn load_elevations(&self, coordinates: &[Position]) -> Result<Vec<f64>, String> {

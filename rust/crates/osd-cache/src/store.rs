@@ -29,6 +29,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Which JSON-valued cache an entry belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +45,7 @@ pub type ElevationLookup = Option<Option<f32>>;
 #[derive(Debug)]
 pub struct CacheStore {
     connection: Mutex<Connection>,
+    write_transactions: AtomicU64,
 }
 
 /// How many entries each cache holds.
@@ -88,7 +90,13 @@ impl CacheStore {
         connection.execute_batch(SCHEMA)?;
         Ok(CacheStore {
             connection: Mutex::new(connection),
+            write_transactions: AtomicU64::new(0),
         })
+    }
+
+    /// Number of SQLite write transactions committed by [`Self::set_elevation_many`].
+    pub fn write_transaction_count(&self) -> u64 {
+        self.write_transactions.load(Ordering::Relaxed)
     }
 
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -103,25 +111,36 @@ impl CacheStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<Vec<ElevationLookup>> {
-        let connection = self.connection();
-        let mut statement =
-            connection.prepare_cached("SELECT value, ts FROM elevation WHERE key = ?")?;
-        keys.iter()
-            .map(|&key| {
-                let row = statement
-                    .query_row([key as i64], |row| {
-                        Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .optional()?;
-                Ok(row.and_then(|(value, ts)| {
-                    (!expired(ts, now_ms, ttl_ms)).then_some(value.map(|v| v as f32))
-                }))
-            })
-            .collect()
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        let results = {
+            let mut statement =
+                transaction.prepare_cached("SELECT value, ts FROM elevation WHERE key = ?")?;
+            keys.iter()
+                .map(|&key| {
+                    let row = statement
+                        .query_row([key as i64], |row| {
+                            Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, i64>(1)?))
+                        })
+                        .optional()?;
+                    Ok(row.and_then(|(value, ts)| {
+                        (!expired(ts, now_ms, ttl_ms)).then_some(value.map(|v| v as f32))
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        transaction.commit()?;
+        Ok(results)
     }
 
     /// Stores elevations, stamped `now_ms`, replacing any there. The last of repeated keys wins.
     pub fn set_elevation_many(&self, entries: &[(u64, Option<f32>)], now_ms: i64) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let unique: HashMap<u64, Option<f32>> = entries.iter().copied().collect();
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -135,6 +154,7 @@ impl CacheStore {
             }
         }
         transaction.commit()?;
+        self.write_transactions.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -408,5 +428,83 @@ mod tests {
             store.get_elevation_many(&[key], 1, 0).unwrap()[0],
             Some(Some(3.0))
         );
+    }
+
+    #[test]
+    fn set_elevation_many_is_a_noop_on_empty_slices() {
+        let dir =
+            std::env::temp_dir().join(format!("osd-cache-empty-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+
+        let store = CacheStore::open(&path).unwrap();
+        // Hold an exclusive write lock from a second connection.
+        let locker = Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        // Empty slice must not open a write transaction, so it succeeds despite the lock.
+        store.set_elevation_many(&[], 1000).unwrap();
+        assert_eq!(store.write_transaction_count(), 0);
+
+        // Non-empty slice must attempt a write transaction and fail while locked.
+        store
+            .connection()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        assert!(store.set_elevation_many(&[(1, Some(42.0))], 1000).is_err());
+        assert_eq!(store.write_transaction_count(), 0);
+
+        locker.execute_batch("ROLLBACK;").unwrap();
+        store.set_elevation_many(&[(1, Some(42.0))], 1000).unwrap();
+        assert_eq!(store.write_transaction_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_elevation_many_runs_in_a_single_read_transaction() {
+        let dir = std::env::temp_dir().join(format!("osd-cache-read-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+
+        let store = CacheStore::open(&path).unwrap();
+        let keys: Vec<u64> = (1..=200).collect();
+        let initial: Vec<(u64, Option<f32>)> = keys.iter().map(|&k| (k, Some(1.0))).collect();
+        store.set_elevation_many(&initial, 1000).unwrap();
+        assert_eq!(store.get_elevation_many(&[], 1000, 0).unwrap(), Vec::new());
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_writer = std::sync::Arc::clone(&stop);
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut conn = Connection::open(&writer_path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            for version in 2u32..=200 {
+                let v = f64::from(version);
+                let tx = conn.transaction().unwrap();
+                tx.execute("UPDATE elevation SET value = ? WHERE key = 1", [v])
+                    .unwrap();
+                tx.execute("UPDATE elevation SET value = ? WHERE key = 200", [v])
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+            stop_writer.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !stop.load(Ordering::Acquire) || reads < 20 {
+            let values = store.get_elevation_many(&keys, 1000, 0).unwrap();
+            assert_eq!(
+                values[0], values[199],
+                "first and last key must be read from the same WAL snapshot"
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1363,6 +1363,7 @@ impl Engine {
 
         let mut stations_by_lift: Vec<(usize, Vec<String>)> = Vec::new();
         let mut orphaned: Vec<usize> = Vec::new();
+        let mut snapped: Vec<(usize, String, Position)> = Vec::new();
 
         for station in stations {
             let Some((lift, point)) = self.find_best_lift(station, THRESHOLD_KM) else {
@@ -1385,20 +1386,6 @@ impl Engine {
 
             let o = &mut self.objects[station];
             o.geometry = Geometry::Point(point);
-            // Snapped onto the lift, the station is where its old elevation no longer applies.
-            // With a lookup it is elevated again at its new position; if that fails upstream
-            // stops, whereas here it is left without one.
-            o.elevations = elevation.and_then(|loader| {
-                match geometry_elevations(loader, &Geometry::Point(point)) {
-                    Ok(z) => Some(z),
-                    Err(error) => {
-                        tracing::warn!(
-                            "no elevation for the snapped station {station_key}: {error}"
-                        );
-                        None
-                    }
-                }
-            });
             if let Payload::Spot { properties } = &mut o.payload
                 && let SpotKind::LiftStation {
                     lift_id,
@@ -1414,10 +1401,35 @@ impl Engine {
                 }
             }
 
+            snapped.push((station, station_key.clone(), point));
+
             match stations_by_lift.iter_mut().find(|(l, _)| *l == lift) {
                 Some((_, keys)) => keys.push(station_key),
                 None => stations_by_lift.push((lift, vec![station_key])),
             }
+        }
+
+        if let Some(loader) = elevation {
+            let points: Vec<Position> = snapped.iter().map(|(_, _, point)| *point).collect();
+            loader.preload_elevations(&points);
+        }
+
+        for (station, station_key, point) in snapped {
+            // Snapped onto the lift, the station is where its old elevation no longer applies.
+            // With a lookup it is elevated again at its new position; if that fails upstream
+            // stops, whereas here it is left without one.
+            self.objects[station].elevations =
+                elevation.and_then(|loader| {
+                    match geometry_elevations(loader, &Geometry::Point(point)) {
+                        Ok(z) => Some(z),
+                        Err(error) => {
+                            tracing::warn!(
+                                "no elevation for the snapped station {station_key}: {error}"
+                            );
+                            None
+                        }
+                    }
+                });
         }
 
         for (lift, keys) in stations_by_lift {
