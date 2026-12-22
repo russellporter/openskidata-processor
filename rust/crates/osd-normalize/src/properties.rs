@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// Top-level keys that take no part in deciding whether two segments are the same run.
+#[cfg(test)]
 const IGNORED_FOR_COMPARISON: &[&str] = &[
     "id",
     "sources",
@@ -32,15 +33,10 @@ const IGNORED_FOR_COMPARISON: &[&str] = &[
     "viewportHint",
 ];
 
-/// A canonical string that is equal for two properties exactly when upstream's
-/// `isPartOfSameRun` considers them the same run.
-///
-/// Upstream deep-compares the properties minus [`IGNORED_FOR_COMPARISON`]. Doing that for
-/// every candidate at every endpoint was a measured cost, so each run is reduced to this
-/// key once and candidates are compared as keys. The serialization is sorted by key, so
-/// the result does not depend on property order -- which is not part of what "same run"
-/// means.
-pub fn comparison_key(properties: &RunProperties) -> String {
+/// The JSON form of [`ComparisonKey`], as the reference its tests compare against: the
+/// properties minus [`IGNORED_FOR_COMPARISON`], serialized sorted by key.
+#[cfg(test)]
+fn comparison_key(properties: &RunProperties) -> String {
     let mut value = serde_json::to_value(properties).expect("run properties serialize");
     if let Some(object) = value.as_object_mut() {
         for key in IGNORED_FOR_COMPARISON {
@@ -50,19 +46,21 @@ pub fn comparison_key(properties: &RunProperties) -> String {
     value.to_string()
 }
 
-/// A canonical string for deep equality of the complete properties.
-///
-/// The merge step compares whole property sets (including the id and viewport hint) to
-/// decide whether two arcs belong to the same group of runs, so runs that came from one
-/// source feature must compare equal and different ones must not.
-pub fn identity_key(properties: &RunProperties) -> String {
+/// The JSON form of [`IdentityKey`], as the reference its tests compare against.
+#[cfg(test)]
+fn identity_key(properties: &RunProperties) -> String {
     serde_json::to_value(properties)
         .expect("run properties serialize")
         .to_string()
 }
 
-/// Borrowed typed key covering the 18 non-ignored fields of [`RunProperties`] that decide
-/// whether two segments belong to the same run.
+/// Equal for two properties exactly when upstream's `isPartOfSameRun` considers them the
+/// same run.
+///
+/// Upstream deep-compares the properties minus the id, sources, ski areas, elevation
+/// profile, places and viewport hint. Doing that for every candidate at every endpoint was
+/// a measured cost, so each run is reduced to this key once and candidates are compared as
+/// keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComparisonKey<'a> {
     feature_type: FeatureType,
@@ -143,16 +141,14 @@ impl<'a> From<&'a RunProperties> for ComparisonKey<'a> {
     }
 }
 
-/// Float wrapper with canonical bit equality and hashing: `-0.0` normalizes to `0.0`, and
-/// all `NaN` payloads normalize to a single canonical bit pattern.
+/// A float compared the way `isDeepStrictEqual` compares numbers (`Object.is`): `NaN` equals
+/// `NaN` whatever its payload, and `-0.0` does not equal `0.0`.
 #[derive(Debug, Clone, Copy)]
 struct CanonicalF64(f64);
 
 impl CanonicalF64 {
     fn bits(self) -> u64 {
-        if self.0 == 0.0 {
-            0.0f64.to_bits()
-        } else if self.0.is_nan() {
+        if self.0.is_nan() {
             f64::NAN.to_bits()
         } else {
             self.0.to_bits()
@@ -434,8 +430,11 @@ impl Hash for CanonicalSkiAreas<'_> {
     }
 }
 
-/// Borrowed typed key covering all 24 fields of [`RunProperties`] for deep equality and
-/// hashing without JSON serialization.
+/// Deep equality of the complete properties, as upstream's `isDeepStrictEqual`.
+///
+/// The merge step compares whole property sets (including the id and viewport hint) to
+/// decide whether two arcs belong to the same group of runs, so runs that came from one
+/// source feature must compare equal and different ones must not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IdentityKey<'a> {
     comparison: ComparisonKey<'a>,
@@ -857,46 +856,32 @@ mod tests {
     }
 
     #[test]
-    fn identity_key_normalizes_negative_zero_and_nan() {
-        let mut pos_zero = sample_properties();
-        pos_zero.viewport_hint = ViewportHint {
-            center: (0.0, 0.0),
-            bearing: Some(0.0),
-            rotated_width_meters: 0.0,
-            rotated_height_meters: 0.0,
-            min_camera_y: 0.0,
-        };
-        pos_zero.elevation_profile = Some(ElevationProfile {
-            heights: vec![0.0, 10.0],
-            resolution: 0.0,
-            target_resolution: 0.0,
-        });
-        pos_zero.ski_areas[0].geometry = SkiAreaGeometry::MultiPolygon {
-            coordinates: vec![vec![vec![vec![0.0, 0.0]]]],
-        };
+    fn identity_key_distinguishes_negative_zero_and_equates_nan() {
+        let zero_in_each_float: Vec<fn(&mut RunProperties, f64)> = vec![
+            |p, zero| p.viewport_hint.center.0 = zero,
+            |p, zero| p.viewport_hint.center.1 = zero,
+            |p, zero| p.viewport_hint.bearing = Some(zero),
+            |p, zero| p.viewport_hint.rotated_width_meters = zero,
+            |p, zero| p.viewport_hint.rotated_height_meters = zero,
+            |p, zero| p.viewport_hint.min_camera_y = zero,
+            |p, zero| p.elevation_profile.as_mut().unwrap().heights[0] = zero,
+            |p, zero| p.elevation_profile.as_mut().unwrap().resolution = zero,
+            |p, zero| p.elevation_profile.as_mut().unwrap().target_resolution = zero,
+            |p, zero| {
+                p.ski_areas[0].geometry = SkiAreaGeometry::MultiPolygon {
+                    coordinates: vec![vec![vec![vec![zero, 1.0]]]],
+                }
+            },
+        ];
+        for set in zero_in_each_float {
+            let mut positive = sample_properties();
+            set(&mut positive, 0.0);
+            let mut negative = sample_properties();
+            set(&mut negative, -0.0);
 
-        let mut neg_zero = pos_zero.clone();
-        neg_zero.viewport_hint = ViewportHint {
-            center: (-0.0, -0.0),
-            bearing: Some(-0.0),
-            rotated_width_meters: -0.0,
-            rotated_height_meters: -0.0,
-            min_camera_y: -0.0,
-        };
-        neg_zero.elevation_profile = Some(ElevationProfile {
-            heights: vec![-0.0, 10.0],
-            resolution: -0.0,
-            target_resolution: -0.0,
-        });
-        neg_zero.ski_areas[0].geometry = SkiAreaGeometry::MultiPolygon {
-            coordinates: vec![vec![vec![vec![-0.0, -0.0]]]],
-        };
-
-        assert_eq!(IdentityKey::from(&pos_zero), IdentityKey::from(&neg_zero));
-        assert_eq!(
-            hash_of(&IdentityKey::from(&pos_zero)),
-            hash_of(&IdentityKey::from(&neg_zero))
-        );
+            assert_ne!(identity_key(&positive), identity_key(&negative));
+            assert_ne!(IdentityKey::from(&positive), IdentityKey::from(&negative));
+        }
 
         // Distinct NaN bit patterns must compare equal and hash identically.
         let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);

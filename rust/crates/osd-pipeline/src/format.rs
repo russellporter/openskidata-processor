@@ -567,7 +567,7 @@ pub fn format_all_owned(input: FormatInput) -> Result<Formatted> {
         ));
     }
 
-    // Runs, normalized as one topology.
+    // Runs, normalized one connected component at a time, with the output of one topology.
     let formatted_runs: Vec<Vec<_>> = input
         .runs
         .into_par_iter()
