@@ -281,3 +281,163 @@ fn snapped_stations_are_elevated_again_or_have_no_elevation() {
     }
     assert!(with >= 10 && without >= 10, "{with} {without}");
 }
+
+#[test]
+fn apply_elevation_and_associate_lift_stations_batch_fetches_by_batch_size() {
+    use openskidata_format::spot::SpotKind;
+    use std::sync::Mutex;
+
+    struct CountingElevation {
+        inner: MockElevation,
+        batch_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl ElevationSource for CountingElevation {
+        fn fetch(&self, coordinates: &[[f64; 2]]) -> Result<Vec<Lookup>, String> {
+            self.batch_sizes.lock().unwrap().push(coordinates.len());
+            self.inner.fetch(coordinates)
+        }
+    }
+
+    let scenes: Scenes = serde_json::from_str(include_str!("elevated_scenes.json")).unwrap();
+    let multi_feature_scene = scenes
+        .scenes
+        .iter()
+        .filter(|s| !s.failures)
+        .find(|s| {
+            let f = common::format(&s.roles);
+            f.runs.len() >= 10 && f.lifts.len() >= 5 && !f.spots.is_empty()
+        })
+        .expect("a multi-feature scene with many runs, lifts, and spots");
+    let station_scene = scenes
+        .scenes
+        .iter()
+        .filter(|s| !s.failures)
+        .find(|s| {
+            s.expected
+                .spots
+                .iter()
+                .any(|sp| sp["properties"]["spotType"].as_str() == Some("lift_station"))
+        })
+        .expect("a scene with a snapped lift station");
+
+    let build_multi_station_input = || {
+        use osd_osm::element::Geometry;
+        let mut combined = common::format(&station_scene.roles);
+        combined.ski_areas.clear();
+        combined.runs.clear();
+        combined.lifts.clear();
+        combined.spots.clear();
+        for copy in 0..4usize {
+            let offset = copy as f64 * 0.05;
+            let mut part = common::format(&station_scene.roles);
+            for lift in &mut part.lifts {
+                lift.properties.id = format!("{}-{copy}", lift.properties.id);
+                match &mut lift.geometry {
+                    Geometry::LineString(pts) => {
+                        for p in pts {
+                            p[0] += offset;
+                            p[1] += offset;
+                        }
+                    }
+                    Geometry::MultiLineString(lines) => {
+                        for line in lines {
+                            for p in line {
+                                p[0] += offset;
+                                p[1] += offset;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for spot in &mut part.spots {
+                spot.properties.base.id = format!("{}-{copy}", spot.properties.base.id);
+                spot.coordinates[0] += offset;
+                spot.coordinates[1] += offset;
+            }
+            combined.lifts.extend(part.lifts);
+            combined.spots.extend(part.spots);
+        }
+        combined.into_cluster_input()
+    };
+
+    // 1. With large batch_size (10,000), apply_elevation issues at most one batched fetch
+    //    and one SQLite write transaction each for the runs, the lifts and the spots.
+    {
+        let cache = CacheStore::open_in_memory().unwrap();
+        let source = CountingElevation {
+            inner: MockElevation { failures: false },
+            batch_sizes: Mutex::new(Vec::new()),
+        };
+        let loader = ElevationLoader::new(&source, &cache, 10_000);
+        let mut formatted = common::format(&multi_feature_scene.roles);
+        assert!(formatted.runs.len() + formatted.lifts.len() + formatted.spots.len() >= 16);
+
+        osd_pipeline::elevation::apply_elevation(&mut formatted, &loader);
+        let apply_batches = source.batch_sizes.lock().unwrap().clone();
+        assert!(
+            apply_batches.len() <= 3,
+            "apply_elevation should fetch at most once per kind of feature, got {apply_batches:?}"
+        );
+        assert_eq!(cache.write_transaction_count(), apply_batches.len() as u64);
+    }
+
+    // 2. associate_lift_stations batches all snapped station coordinates into 1 fetch (and respects
+    //    smaller batch_size limits) instead of one fetch per snapped station.
+    for batch_size in [10_000usize, 2usize] {
+        let cache = CacheStore::open_in_memory().unwrap();
+        let source = CountingElevation {
+            inner: MockElevation { failures: false },
+            batch_sizes: Mutex::new(Vec::new()),
+        };
+        let loader = ElevationLoader::new(&source, &cache, batch_size);
+        let output = osd_cluster::engine::cluster_enriched(
+            build_multi_station_input(),
+            &osd_cluster::engine::Enrichment {
+                geocoder: None,
+                elevation: Some(&loader),
+            },
+        )
+        .unwrap();
+        let snapped_stations: usize = output
+            .spots
+            .iter()
+            .filter(|s| matches!(s.properties.kind, SpotKind::LiftStation { .. }))
+            .count();
+        assert!(snapped_stations >= 4, "expected >= 4 snapped stations");
+        let cluster_batches = source.batch_sizes.lock().unwrap().clone();
+        let expected_calls = snapped_stations.div_ceil(batch_size);
+        assert_eq!(
+            cluster_batches.len(),
+            expected_calls,
+            "associate_lift_stations with batch_size={batch_size} should batch {snapped_stations} snapped stations into {expected_calls} fetch(es), got {cluster_batches:?}"
+        );
+        assert!(cluster_batches.iter().all(|&n| n > 0 && n <= batch_size));
+        assert_eq!(cache.write_transaction_count(), expected_calls as u64);
+    }
+
+    // 3. With a small batch_size, every fetch is strictly bounded by batch_size, and only the last
+    //    batch of each kind of feature may be short.
+    {
+        let batch_size = 15;
+        let cache = CacheStore::open_in_memory().unwrap();
+        let source = CountingElevation {
+            inner: MockElevation { failures: false },
+            batch_sizes: Mutex::new(Vec::new()),
+        };
+        let loader = ElevationLoader::new(&source, &cache, batch_size);
+        let mut formatted = common::format(&multi_feature_scene.roles);
+        osd_pipeline::elevation::apply_elevation(&mut formatted, &loader);
+
+        let batches = source.batch_sizes.lock().unwrap().clone();
+        assert!(batches.len() >= 2, "expected multiple batches: {batches:?}");
+        assert!(
+            batches.iter().all(|&n| n > 0 && n <= batch_size),
+            "every batch must be <= {batch_size}: {batches:?}"
+        );
+        let total: usize = batches.iter().sum();
+        assert!(batches.len() <= total.div_ceil(batch_size) + 2);
+        assert_eq!(cache.write_transaction_count(), batches.len() as u64);
+    }
+}

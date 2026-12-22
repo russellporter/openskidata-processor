@@ -390,3 +390,122 @@ fn clone_state(state: &State) -> State {
         missing: state.missing.clone(),
     }
 }
+
+fn flat_png_tile(size: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, size, size);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    // (1234.5 + 10000) * 10 = 112345 = 0x01B6D9.
+    let pixels: Vec<u8> = (0..(size * size) as usize)
+        .flat_map(|_| [0x01, 0xB6, 0xD9])
+        .collect();
+    writer.write_image_data(&pixels).unwrap();
+    drop(writer);
+    out
+}
+
+#[test]
+fn repeated_lookups_on_same_zoom_12_tile_decode_once_within_lru_limit() {
+    let tile_bytes = flat_png_tile(16);
+    let server = Server::start_bytes(Duration::ZERO, move |_, _, _| (200, tile_bytes.clone()));
+    let dir = scratch("decoded-lru");
+    let config = TerrainTileConfig {
+        url_template: format!(
+            "{}/{{z}}/{{x}}/{{y}}.png",
+            server.url.trim_end_matches("/geo")
+        ),
+        encoding: TileEncoding::Mapbox,
+        tile_size: 16,
+        cache_dir: dir.clone(),
+        cache_max_tiles: 100,
+        tile_concurrency: 1,
+        zooms: vec![12],
+    };
+    let source = TerrainTileSource::with_decoded_cache_capacity(config, 2).unwrap();
+
+    // Five nearby points inside the same zoom-12 tile (well away from tile borders).
+    let same_tile_points = [
+        [46.020, 7.745],
+        [46.021, 7.746],
+        [46.022, 7.747],
+        [46.023, 7.748],
+        [46.024, 7.749],
+    ];
+    for point in same_tile_points {
+        let res = source.fetch_elevations(&[point], &[12]);
+        assert_eq!(res.len(), 1);
+        let h = res[0].as_ref().unwrap().unwrap();
+        assert!(close(h, 1234.5), "got {h}");
+    }
+    assert_eq!(
+        source.decode_count(),
+        1,
+        "tile must be decoded only once while inside the LRU limit"
+    );
+    assert_eq!(server.paths().len(), 1);
+
+    // Fetch two other zoom-12 tiles (at their exact centers so each needs only 1 tile) to evict
+    // the first tile from the 2-entry decoded LRU.
+    let tile_center = |tx: i64, ty: i64| -> [f64; 2] {
+        let n = f64::from(1u32 << 12);
+        let lon = ((tx as f64 + 0.5) / n) * 360.0 - 180.0;
+        let lat = (std::f64::consts::PI * (1.0 - 2.0 * (ty as f64 + 0.5) / n))
+            .sinh()
+            .atan()
+            .to_degrees();
+        [lat, lon]
+    };
+    let first_tile = lon_lat_to_tile_pixel(same_tile_points[0][1], same_tile_points[0][0], 12, 16);
+    let other_tile_1 = tile_center(first_tile.tile_x + 1, first_tile.tile_y);
+    let other_tile_2 = tile_center(first_tile.tile_x + 2, first_tile.tile_y);
+    assert!(source.fetch_elevations(&[other_tile_1], &[12])[0].is_ok());
+    assert!(source.fetch_elevations(&[other_tile_2], &[12])[0].is_ok());
+    assert_eq!(source.decode_count(), 3);
+    assert_eq!(server.paths().len(), 3);
+
+    // Accessing the first tile again re-decodes from TileDiskCache without a new HTTP request.
+    let res = source.fetch_elevations(&[same_tile_points[0]], &[12]);
+    assert!(close(res[0].as_ref().unwrap().unwrap(), 1234.5));
+    assert_eq!(source.decode_count(), 4);
+    assert_eq!(server.paths().len(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lookup_across_many_tiles_does_not_hold_them_all() {
+    let tile_bytes = flat_png_tile(16);
+    let server = Server::start_bytes(Duration::ZERO, move |_, _, _| (200, tile_bytes.clone()));
+    let dir = scratch("tiles-in-use");
+    let config = TerrainTileConfig {
+        url_template: format!(
+            "{}/{{z}}/{{x}}/{{y}}.png",
+            server.url.trim_end_matches("/geo")
+        ),
+        encoding: TileEncoding::Mapbox,
+        tile_size: 16,
+        cache_dir: dir.clone(),
+        cache_max_tiles: 1000,
+        tile_concurrency: 4,
+        zooms: vec![12],
+    };
+    let source = TerrainTileSource::with_decoded_cache_capacity(config, 1).unwrap();
+
+    // The middles of 200 tiles along the equator, then the first again.
+    let mut points: Vec<[f64; 2]> = (0..200)
+        .map(|i| [-0.04, (f64::from(i) + 0.53) / 4096.0 * 360.0])
+        .collect();
+    points.push(points[0]);
+    let heights = source.fetch_elevations(&points, &[12]);
+    assert_eq!(heights.len(), 201);
+    for height in heights {
+        assert!(close(height.unwrap().unwrap(), 1234.5));
+    }
+    // By then the first tile had been let go, and it was decoded again from the disk cache.
+    assert_eq!(server.paths().len(), 200);
+    assert_eq!(source.decode_count(), 201);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
