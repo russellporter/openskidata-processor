@@ -28,7 +28,7 @@
 
 use crate::chains::{ChainGraph, JoinKey, Segment};
 use crate::components::ComponentIndex;
-use crate::properties::{comparison_key, identity_key, merged_properties};
+use crate::properties::{ComparisonKey, IdentityKey, merged_properties};
 use crate::topology::{InputGeometry, TopoGeometry, Topology, topology};
 use anyhow::{Result, anyhow};
 use openskidata_format::run::RunProperties;
@@ -197,13 +197,13 @@ fn merge_overlapping(
     let properties: Vec<RunProperties> = runs.iter().map(|r| r.properties.clone()).collect();
 
     // Runs with equal complete properties share an identity.
-    let mut identities: HashMap<String, usize> = HashMap::new();
+    let mut identities: HashMap<IdentityKey<'_>, usize> = HashMap::new();
     let identity_of: Vec<usize> = runs
         .iter()
         .map(|run| {
             let next = identities.len();
             *identities
-                .entry(identity_key(&run.properties))
+                .entry(IdentityKey::from(&run.properties))
                 .or_insert(next)
         })
         .collect();
@@ -317,14 +317,14 @@ fn combine_segments(
         .filter(|line| !is_degenerate(&line.coordinates))
         .collect();
 
-    let mut join_keys: HashMap<String, u64> = HashMap::new();
+    let mut join_keys: HashMap<ComparisonKey<'_>, u64> = HashMap::new();
     let segments: Vec<Segment> = lines
         .iter()
         .enumerate()
         .map(|(position, line)| {
             let next = join_keys.len() as u64;
             let key = *join_keys
-                .entry(comparison_key(&line.properties))
+                .entry(ComparisonKey::from(&line.properties))
                 .or_insert(next);
             Segment {
                 run: position,
