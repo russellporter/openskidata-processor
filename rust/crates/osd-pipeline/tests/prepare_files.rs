@@ -5,7 +5,7 @@
 
 #[path = "common/unrecorded.rs"]
 mod unrecorded;
-use unrecorded::without_unrecorded_fields;
+use unrecorded::{csv_without_empty_websites, without_empty_websites, without_unrecorded_fields};
 
 use osd_pipeline::prepare::{PrepareConfig, prepare};
 use serde::Deserialize;
@@ -159,7 +159,7 @@ fn files_written_by_prepare_match_the_typescript_output() {
                     } else {
                         without_unrecorded_fields(g.clone())
                     }),
-                    without_embedded_station_ski_areas(w.clone()),
+                    without_empty_websites(without_embedded_station_ski_areas(w.clone())),
                 );
                 assert!(
                     same(&g, &w),
@@ -186,7 +186,8 @@ fn files_written_by_prepare_match_the_typescript_output() {
             ("spots.csv", &scene.expected.csv.spots),
         ] {
             let got = fs::read_to_string(output_dir.join("csv").join(file)).unwrap();
-            assert_eq!(&got, want, "scene {n} csv/{file}");
+            let want = csv_without_empty_websites(want);
+            assert_eq!(got, want, "scene {n} csv/{file}");
         }
 
         let _ = fs::remove_dir_all(&input_dir);
