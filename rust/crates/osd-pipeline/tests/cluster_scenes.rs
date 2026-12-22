@@ -7,6 +7,7 @@ use osd_cluster::engine::ClusterOutput;
 use osd_out::{csv, mapboxgl};
 
 mod common;
+use common::unrecorded::{csv_without_empty_websites, without_empty_websites};
 use common::{Roles, feature_json, same, without_embedded_station_ski_areas};
 use serde::Deserialize;
 use serde_json::Value;
@@ -125,7 +126,8 @@ fn every_recorded_scene_is_reproduced() {
                 ("csv.lifts", &got.lifts, &want.lifts),
                 ("csv.spots", &got.spots, &want.spots),
             ] {
-                if !roles.contains(&role.trim_start_matches("csv.")) || got == want {
+                let want = csv_without_empty_websites(want);
+                if !roles.contains(&role.trim_start_matches("csv.")) || got == &want {
                     continue;
                 }
                 scene_failed = true;
@@ -155,7 +157,7 @@ fn every_recorded_scene_is_reproduced() {
                 continue;
             }
             for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                let w = &without_embedded_station_ski_areas(w.clone());
+                let w = &without_empty_websites(without_embedded_station_ski_areas(w.clone()));
                 if !same(g, w) {
                     scene_failed = true;
                     failures.push(format!(

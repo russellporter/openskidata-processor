@@ -3,7 +3,7 @@
 //! Replaces the tag-reading half of `src/transforms/RunFormatter.ts`, plus the shared
 //! helpers in `OSMTransforms.ts` that it uses.
 
-use crate::osm::{first_value, osm_name, osm_ref};
+use crate::osm::{first_value, osm_name, osm_ref, websites_from_opt};
 use crate::status::{Tags, status_and_value};
 use openskidata_format::source::Source;
 use openskidata_format::{
@@ -181,12 +181,11 @@ pub fn description(tags: &Tags) -> Option<String> {
     first_present(tags, &["piste:description", "description"]).map(str::to_owned)
 }
 
-/// The websites of a run.
+/// The validated `http://` or `https://` websites of a run or lift.
 ///
-/// `[tags.website].filter(notEmpty)` upstream, and `notEmpty` rejects only null and
-/// undefined, so an empty-string website is kept as `[""]`.
+/// Trims surrounding whitespace and drops empty strings or non-HTTP(S) schemes.
 pub fn websites(tags: &Tags) -> Vec<String> {
-    tags.get("website").cloned().into_iter().collect()
+    websites_from_opt(tags.get("website").map(String::as_str))
 }
 
 /// The properties of a run that tags alone determine.
@@ -435,8 +434,32 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_website_is_kept() {
-        assert_eq!(websites(&tags(&[("website", "")])), vec![String::new()]);
+    fn websites_keeps_http_and_https_and_drops_invalid_schemes() {
+        assert_eq!(
+            websites(&tags(&[("website", "https://example.com")])),
+            vec!["https://example.com".to_owned()]
+        );
+        assert_eq!(
+            websites(&tags(&[("website", "http://example.com")])),
+            vec!["http://example.com".to_owned()]
+        );
+        assert_eq!(
+            websites(&tags(&[("website", "  HTTPS://example.com/run  ")])),
+            vec!["HTTPS://example.com/run".to_owned()]
+        );
+        for rejected in [
+            "",
+            "javascript:void(0)",
+            "data:text/plain,marker",
+            "tel:+10000000000",
+            "www.example.com",
+        ] {
+            assert_eq!(
+                websites(&tags(&[("website", rejected)])),
+                Vec::<String>::new(),
+                "should drop {rejected:?}"
+            );
+        }
         assert_eq!(websites(&tags(&[])), Vec::<String>::new());
     }
 

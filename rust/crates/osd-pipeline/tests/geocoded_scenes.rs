@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 mod common;
+use common::unrecorded::without_empty_websites;
 use common::{Roles, feature_json, same, without_embedded_station_ski_areas};
 
 #[derive(Deserialize)]
@@ -157,7 +158,7 @@ fn every_recorded_geocoded_scene_is_reproduced() {
                 continue;
             }
             for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                let w = &without_embedded_station_ski_areas(w.clone());
+                let w = &without_empty_websites(without_embedded_station_ski_areas(w.clone()));
                 if !same(g, w) {
                     failures.push(format!(
                         "scene {n} {role}[{i}]\n  actual:   {g}\n  expected: {w}"
