@@ -337,4 +337,36 @@ mod tests {
         assert_eq!(duration_seconds(Some("1:2:3")), None);
         assert_eq!(duration_seconds(Some("a:b")), None);
     }
+
+    #[test]
+    fn lift_properties_filters_website_schemes() {
+        let valid = lift_properties(
+            &tags(&[
+                ("aerialway", "gondola"),
+                ("website", "https://example.com/lift"),
+            ]),
+            "way",
+            1,
+        )
+        .unwrap();
+        assert_eq!(valid.websites, vec!["https://example.com/lift".to_owned()]);
+
+        for rejected in [
+            "javascript:void(0)",
+            "data:text/plain,marker",
+            "tel:+10000000000",
+            "",
+        ] {
+            let lift = lift_properties(
+                &tags(&[("aerialway", "gondola"), ("website", rejected)]),
+                "way",
+                1,
+            )
+            .unwrap();
+            assert!(
+                lift.websites.is_empty(),
+                "lift should drop website {rejected:?}"
+            );
+        }
+    }
 }

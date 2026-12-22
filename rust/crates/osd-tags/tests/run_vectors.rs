@@ -257,11 +257,14 @@ fn remaining_run_properties_match_the_live_implementation() {
             case.tags
         );
 
+        // Intentional divergence from the recorded upstream vectors: empty and non-HTTP(S)
+        // websites are now dropped by the URL scheme allowlist.
         let expected_websites: Vec<&str> = output["websites"]
             .as_array()
             .expect("websites array")
             .iter()
             .map(|w| w.as_str().expect("string"))
+            .filter(|w| !w.is_empty())
             .collect();
         assert_eq!(
             websites(&case.tags)

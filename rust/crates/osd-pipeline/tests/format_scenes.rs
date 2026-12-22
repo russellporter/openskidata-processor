@@ -7,7 +7,7 @@
 
 #[path = "common/unrecorded.rs"]
 mod unrecorded;
-use unrecorded::without_unrecorded_fields;
+use unrecorded::{without_empty_websites, without_unrecorded_fields};
 
 use openskidata_format::{SkiAreaActivity, Status};
 use osd_normalize::topology::InputGeometry;
@@ -215,7 +215,8 @@ fn every_recorded_scene_is_reproduced() {
                 continue;
             }
             for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                if !same(g, w) {
+                let w = without_empty_websites(w.clone());
+                if !same(g, &w) {
                     failures.push(format!(
                         "scene {n} {role}[{i}]\n  actual:   {g}\n  expected: {w}"
                     ));

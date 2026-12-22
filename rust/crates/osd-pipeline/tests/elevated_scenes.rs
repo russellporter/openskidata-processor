@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 mod common;
+use common::unrecorded::{csv_without_empty_websites, without_empty_websites};
 use common::{Roles, feature_json, first_difference, same, without_embedded_station_ski_areas};
 
 #[derive(Deserialize)]
@@ -116,7 +117,7 @@ fn every_recorded_elevated_scene_is_reproduced() {
                 return;
             }
             for (i, (g, w)) in got.iter().zip(want).enumerate() {
-                let w = without_embedded_station_ski_areas(w.clone());
+                let w = without_empty_websites(without_embedded_station_ski_areas(w.clone()));
                 if let Some(d) = first_difference(g, &w, "") {
                     // Group by the property path without array indices.
                     let class = d
@@ -198,7 +199,8 @@ fn every_recorded_elevated_scene_is_reproduced() {
                 &want.csv.spots,
             ),
         ] {
-            if &got != expected {
+            let expected = csv_without_empty_websites(expected);
+            if got != expected {
                 let line = got
                     .lines()
                     .zip(expected.lines())

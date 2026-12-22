@@ -25,6 +25,38 @@ pub fn first_value(tags: &Tags, key: &str) -> Option<String> {
     Some(input.split(';').next().unwrap_or(input).to_owned())
 }
 
+fn strip_http_scheme_prefix(s: &str) -> Option<&str> {
+    for prefix in ["https://", "http://"] {
+        if s.len() >= prefix.len()
+            && s.is_char_boundary(prefix.len())
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some(&s[prefix.len()..]);
+        }
+    }
+    None
+}
+
+/// Validates a website URL, trimming surrounding whitespace and keeping only
+/// `http://` and `https://` URLs with a non-empty host.
+pub fn valid_website(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = strip_http_scheme_prefix(trimmed)?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extracts a validated `websites` list from an optional website tag or property.
+pub fn websites_from_opt(website: Option<&str>) -> Vec<String> {
+    website.and_then(valid_website).into_iter().collect()
+}
+
 /// The reference code of a feature.
 ///
 /// Replaces `getOSMRef`. The priority order is deliberate: a local reference, and a
@@ -252,5 +284,47 @@ mod tests {
         assert_eq!(strip_ref_prefix("11Peak Chair", "11"), "11Peak Chair");
         assert_eq!(strip_ref_prefix("110 - Other", "11"), "110 - Other");
         assert_eq!(strip_ref_prefix("Peak Chair 11", "11"), "Peak Chair 11");
+    }
+
+    #[test]
+    fn valid_website_accepts_http_and_https_urls() {
+        assert_eq!(
+            valid_website("https://example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            valid_website("http://example.com").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            valid_website("  HTTPS://Example.COM/ski?a=1#top  ").as_deref(),
+            Some("HTTPS://Example.COM/ski?a=1#top")
+        );
+        assert_eq!(
+            valid_website("Http://例え.jp/path").as_deref(),
+            Some("Http://例え.jp/path")
+        );
+    }
+
+    #[test]
+    fn valid_website_drops_non_http_schemes_and_invalid_values() {
+        for rejected in [
+            "",
+            "   ",
+            "javascript:void(0)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/plain,marker",
+            "tel:+10000000000",
+            "ftp://example.com",
+            "www.example.com",
+            "//example.com",
+            "http://",
+            "https://",
+            "http:///path",
+            "https://exa mple.com",
+            "https://example.com\n/path",
+        ] {
+            assert_eq!(valid_website(rejected), None, "should reject {rejected:?}");
+        }
     }
 }

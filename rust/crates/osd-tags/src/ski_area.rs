@@ -14,7 +14,7 @@
 //! where the geometry is, and `getRunDifficultyConvention`'s embedded region polygons are
 //! not ported yet, so the caller supplies it.
 
-use crate::osm::{first_value, osm_name};
+use crate::osm::{first_value, osm_name, websites_from_opt};
 use crate::status::{Tags, status_and_value};
 use openskidata_format::source::Source;
 use openskidata_format::{RunDifficultyConvention, SkiAreaActivity, SourceType, Status};
@@ -53,13 +53,9 @@ pub fn placeholder_site_geometry(relation_id: i64) -> [f64; 3] {
     [360.0, 360.0, relation_id as f64]
 }
 
-/// `[tags.website].filter(notEmpty)`.
-///
-/// `notEmpty` rejects only null and undefined, so an empty-string website **is kept**:
-/// `website=""` yields `[""]`. That is almost certainly not what upstream intends, but it is
-/// what it does, and the recorded vectors pin it.
+/// Extracts validated `http://` or `https://` websites, dropping empty or non-HTTP values.
 fn websites(website: Option<&str>) -> Vec<String> {
-    website.map(|w| vec![w.to_owned()]).unwrap_or_default()
+    websites_from_opt(website)
 }
 
 fn osm_source(osm_type: &str, osm_id: i64) -> Source {
@@ -142,8 +138,7 @@ pub struct SkimapInput<'a> {
 
 /// A Skimap.org ski area. Never rejected: the source is curated, so everything is kept.
 ///
-/// The two empty-string rules differ, and both are upstream's: the name uses `||`, so an
-/// empty name becomes `null`, but the website goes through `notEmpty`, which keeps `""`.
+/// Empty names become `None`, and non-HTTP/empty websites are dropped by the URL allowlist.
 pub fn skimap(input: SkimapInput<'_>) -> SkiAreaTagProperties {
     SkiAreaTagProperties {
         name: input.name.filter(|n| !n.is_empty()).map(str::to_owned),
@@ -275,9 +270,8 @@ mod tests {
         );
     }
 
-    /// The two empty-string rules differ, and both are upstream's.
     #[test]
-    fn skimap_name_and_website_treat_empty_strings_differently() {
+    fn skimap_drops_empty_name_and_non_http_websites() {
         let result = skimap(SkimapInput {
             id: "1",
             name: Some(""),
@@ -286,11 +280,58 @@ mod tests {
             official_website: Some(""),
         });
         assert_eq!(result.name, None, "an empty name becomes null");
-        assert_eq!(
-            result.websites,
-            vec![String::new()],
-            "an empty website is kept"
-        );
+        assert!(result.websites.is_empty(), "an empty website is dropped");
+
+        for invalid in [
+            "javascript:void(0)",
+            "data:text/plain,marker",
+            "tel:+10000000000",
+            "www.example.com",
+        ] {
+            let result = skimap(SkimapInput {
+                id: "1",
+                name: Some("Resort"),
+                status: Some(Status::Operating),
+                activities: &[],
+                official_website: Some(invalid),
+            });
+            assert!(
+                result.websites.is_empty(),
+                "non-http website {invalid:?} should be dropped"
+            );
+        }
+
+        let valid = skimap(SkimapInput {
+            id: "1",
+            name: Some("Resort"),
+            status: Some(Status::Operating),
+            activities: &[],
+            official_website: Some("https://example.com"),
+        });
+        assert_eq!(valid.websites, vec!["https://example.com".to_owned()]);
+    }
+
+    #[test]
+    fn osm_ski_area_filters_website_schemes() {
+        let valid = landuse(
+            "way",
+            7,
+            &tags(&[
+                ("landuse", "winter_sports"),
+                ("website", "http://example.com"),
+            ]),
+            GeometryKind::Polygon,
+        )
+        .expect("a ski area");
+        assert_eq!(valid.websites, vec!["http://example.com".to_owned()]);
+
+        let rejected = site(
+            "relation",
+            5,
+            &tags(&[("site", "piste"), ("website", "javascript:void(0)")]),
+        )
+        .expect("a site");
+        assert!(rejected.websites.is_empty());
     }
 
     #[test]
