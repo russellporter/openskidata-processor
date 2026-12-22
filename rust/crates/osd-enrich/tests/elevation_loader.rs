@@ -221,3 +221,34 @@ fn preload_elevations_batches_deduplicates_and_isolates_failures() {
     assert_eq!(source.batches.lock().unwrap().len(), 4);
     assert_eq!(source.batches.lock().unwrap()[3], vec![c3]);
 }
+
+#[test]
+fn a_lookup_that_failed_in_a_preload_is_asked_for_again() {
+    use osd_enrich::elevation::{ElevationSource, Lookup};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The first request fails point by point, as a terrain tile or tileserver-gl error does.
+    struct FailsOnce(AtomicUsize);
+    impl ElevationSource for FailsOnce {
+        fn fetch(&self, coordinates: &[[f64; 2]]) -> Result<Vec<Lookup>, String> {
+            let failing = self.0.fetch_add(1, Ordering::Relaxed) == 0;
+            Ok(coordinates
+                .iter()
+                .map(|_| {
+                    if failing {
+                        Err("HTTP 503".to_owned())
+                    } else {
+                        Ok(Some(1000.0))
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let source = FailsOnce(AtomicUsize::new(0));
+    let cache = CacheStore::open_in_memory().unwrap();
+    let loader = ElevationLoader::new(&source, &cache, 100);
+    let points = [[7.0, 46.0], [7.1, 46.0]];
+    loader.preload_elevations(&points);
+    assert_eq!(loader.load_elevations(&points), Ok(vec![1000.0, 1000.0]));
+}

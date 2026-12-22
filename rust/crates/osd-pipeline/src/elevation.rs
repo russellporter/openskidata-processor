@@ -47,7 +47,7 @@ struct Elevated {
     profile: Option<Option<ElevationProfile>>,
 }
 
-fn enhance_with_profile(
+fn enhance(
     loader: &ElevationLoader<'_>,
     geometry: &Geometry,
     is_run: bool,
@@ -94,60 +94,86 @@ fn enhance_with_profile(
     }
 }
 
+/// How many coordinates are gathered before they are looked up together: many batches' worth, but
+/// few beside all the coordinates of a planet run.
+const PRELOAD_COORDINATES: usize = 100_000;
+
+/// Applies elevations to `features` a window at a time. `plan` adds the coordinates a feature will
+/// ask for to the list, they are preloaded together, and `apply` then finds them in the loader's
+/// memo. Failures are still each feature's own.
+fn in_windows<F, P>(
+    loader: &ElevationLoader<'_>,
+    features: &mut [F],
+    plan: impl Fn(&F, &mut Vec<Position>) -> P,
+    apply: impl Fn(&mut F, P),
+) {
+    let mut coordinates: Vec<Position> = Vec::new();
+    let mut plans: Vec<P> = Vec::new();
+    let mut start = 0;
+    for end in 1..=features.len() {
+        plans.push(plan(&features[end - 1], &mut coordinates));
+        if coordinates.len() >= PRELOAD_COORDINATES || end == features.len() {
+            loader.preload_elevations(&coordinates);
+            coordinates.clear();
+            for (feature, plan) in features[start..end].iter_mut().zip(plans.drain(..)) {
+                apply(feature, plan);
+            }
+            start = end;
+        }
+    }
+}
+
 /// Looks up and applies elevations to every run, lift and spot.
 pub fn apply_elevation(formatted: &mut Formatted, loader: &ElevationLoader<'_>) {
-    // Phase 1: compute run profile points once, collect all coordinates across runs, lifts, and
-    // spots, and batch-preload them into the loader's cache and in-memory memo.
-    let mut preload_coords: Vec<Position> = Vec::new();
-    let mut run_plans: Vec<(Geometry, ProfilePlan)> = Vec::with_capacity(formatted.runs.len());
-    for run in &formatted.runs {
-        let geometry = geometry_of_run(&run.geometry);
-        let profile = profile_points(&geometry);
-        match &profile {
-            Some(Ok((_, points))) => {
-                preload_coords.extend(flat_coordinates(&geometry));
-                preload_coords.extend(points.iter().copied());
+    in_windows(
+        loader,
+        &mut formatted.runs,
+        |run, coordinates| {
+            let geometry = geometry_of_run(&run.geometry);
+            let profile = profile_points(&geometry);
+            // Without profile points nothing is looked up for the run.
+            if !matches!(profile, Some(Err(_))) {
+                coordinates.extend(flat_coordinates(&geometry));
             }
-            None => {
-                preload_coords.extend(flat_coordinates(&geometry));
+            if let Some(Ok((_, points))) = &profile {
+                coordinates.extend(points);
             }
-            Some(Err(_)) => {}
-        }
-        run_plans.push((geometry, profile));
-    }
-    for lift in &formatted.lifts {
-        preload_coords.extend(flat_coordinates(&lift.geometry));
-    }
-    for spot in &formatted.spots {
-        preload_coords.push(spot.coordinates);
-    }
-    loader.preload_elevations(&preload_coords);
-
-    // Phase 2: apply elevations, run profiles, and viewport hints from the warmed memo so
-    // per-feature error handling stays unchanged.
-    for (run, (geometry, profile)) in formatted.runs.iter_mut().zip(run_plans) {
-        let elevated = enhance_with_profile(loader, &geometry, true, profile);
-        if let Some(profile) = elevated.profile {
-            run.properties.elevation_profile = profile;
-        }
-        if let Some(z) = elevated.elevations {
-            run.properties.viewport_hint = viewport_hint_with_elevations(&geometry, &z);
-            run.elevations = Some(z);
-        }
-    }
-    for lift in &mut formatted.lifts {
-        let elevated = enhance_with_profile(loader, &lift.geometry, false, None);
-        if let Some(z) = elevated.elevations {
-            lift.properties.viewport_hint = viewport_hint_with_elevations(&lift.geometry, &z);
-            lift.elevations = Some(z);
-        }
-    }
-    for spot in &mut formatted.spots {
-        let geometry = Geometry::Point(spot.coordinates);
-        let elevated = enhance_with_profile(loader, &geometry, false, None);
-        if let Some(z) = elevated.elevations {
-            spot.properties.base.viewport_hint = viewport_hint_with_elevations(&geometry, &z);
-            spot.elevations = Some(z);
-        }
-    }
+            (geometry, profile)
+        },
+        |run, (geometry, profile)| {
+            let elevated = enhance(loader, &geometry, true, profile);
+            if let Some(profile) = elevated.profile {
+                run.properties.elevation_profile = profile;
+            }
+            if let Some(z) = elevated.elevations {
+                run.properties.viewport_hint = viewport_hint_with_elevations(&geometry, &z);
+                run.elevations = Some(z);
+            }
+        },
+    );
+    in_windows(
+        loader,
+        &mut formatted.lifts,
+        |lift, coordinates| coordinates.extend(flat_coordinates(&lift.geometry)),
+        |lift, ()| {
+            let elevated = enhance(loader, &lift.geometry, false, None);
+            if let Some(z) = elevated.elevations {
+                lift.properties.viewport_hint = viewport_hint_with_elevations(&lift.geometry, &z);
+                lift.elevations = Some(z);
+            }
+        },
+    );
+    in_windows(
+        loader,
+        &mut formatted.spots,
+        |spot, coordinates| coordinates.push(spot.coordinates),
+        |spot, ()| {
+            let geometry = Geometry::Point(spot.coordinates);
+            let elevated = enhance(loader, &geometry, false, None);
+            if let Some(z) = elevated.elevations {
+                spot.properties.base.viewport_hint = viewport_hint_with_elevations(&geometry, &z);
+                spot.elevations = Some(z);
+            }
+        },
+    );
 }

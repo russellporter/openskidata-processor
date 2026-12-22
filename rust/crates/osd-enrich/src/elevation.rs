@@ -239,17 +239,18 @@ impl<'a> ElevationLoader<'a> {
         }
     }
 
-    /// `batchLoadElevations` for cells not yet looked up.
-    fn batch_load(&self, cells: &[u64]) -> Result<Vec<Option<f64>>, String> {
+    /// `batchLoadElevations` for cells not yet looked up: each cell's height, or why its own
+    /// lookup failed.
+    fn batch_load(&self, cells: &[u64]) -> Result<Vec<Lookup>, String> {
         let cached = self
             .cache
             .get_elevation_many(cells, now_ms(), ELEVATION_CACHE_TTL_MS)
             .map_err(|e| e.to_string())?;
-        let mut results: Vec<Option<f64>> = vec![None; cells.len()];
+        let mut results: Vec<Lookup> = vec![Ok(None); cells.len()];
         let mut uncached: Vec<usize> = Vec::new();
         for (i, entry) in cached.into_iter().enumerate() {
             match entry {
-                Some(height) => results[i] = height.map(as_cached),
+                Some(height) => results[i] = Ok(height.map(as_cached)),
                 None => uncached.push(i),
             }
         }
@@ -275,13 +276,11 @@ impl<'a> ElevationLoader<'a> {
 
         let mut entries: Vec<(u64, Option<f32>)> = Vec::new();
         for (&i, lookup) in uncached.iter().zip(fetched) {
-            match lookup {
-                Ok(height) => {
-                    entries.push((cells[i], height.map(|h| h as f32)));
-                    results[i] = height;
-                }
+            match &lookup {
+                Ok(height) => entries.push((cells[i], height.map(|h| h as f32))),
                 Err(error) => tracing::warn!("elevation fetch error: {error}"),
             }
+            results[i] = lookup;
         }
         self.cache
             .set_elevation_many(&entries, now_ms())
@@ -293,8 +292,9 @@ impl<'a> ElevationLoader<'a> {
     /// in-memory memo, deduplicating unmemoized geohash cells in first-seen order and loading
     /// them in `self.batch_size` chunks.
     ///
-    /// Chunk failures are logged and isolated: later chunks still run, and cells in a failing
-    /// chunk are neither cached nor memoized so per-feature lookups handle them unchanged.
+    /// Failures are logged and isolated: later chunks still run, and a cell that failed, alone or
+    /// with its chunk, is neither cached nor memoized, so the features that need it ask again
+    /// rather than all losing their elevations to one failed request.
     pub fn preload_elevations(&self, coordinates: &[Position]) {
         if coordinates.is_empty() {
             return;
@@ -310,9 +310,14 @@ impl<'a> ElevationLoader<'a> {
         };
         for batch in missing.chunks(self.batch_size) {
             match self.batch_load(batch) {
-                Ok(heights) => {
+                Ok(lookups) => {
                     let mut memo = self.memo.lock().expect("memo lock");
-                    memo.extend(batch.iter().copied().zip(heights));
+                    memo.extend(
+                        batch
+                            .iter()
+                            .zip(lookups)
+                            .filter_map(|(&cell, lookup)| Some((cell, lookup.ok()?))),
+                    );
                 }
                 Err(error) => {
                     tracing::warn!("elevation preload batch failed: {error}");
@@ -341,8 +346,9 @@ impl<'a> ElevationLoader<'a> {
         let mut failure: Option<String> = None;
         for batch in missing.chunks(self.batch_size) {
             match self.batch_load(batch) {
-                Ok(heights) => {
+                Ok(lookups) => {
                     let mut memo = self.memo.lock().expect("memo lock");
+                    let heights = lookups.into_iter().map(|lookup| lookup.ok().flatten());
                     memo.extend(batch.iter().copied().zip(heights));
                 }
                 Err(error) => {

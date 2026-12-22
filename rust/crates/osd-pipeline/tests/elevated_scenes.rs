@@ -360,8 +360,8 @@ fn apply_elevation_and_associate_lift_stations_batch_fetches_by_batch_size() {
         combined.into_cluster_input()
     };
 
-    // 1. With large batch_size (10,000), apply_elevation issues a single batched fetch and a
-    //    single SQLite write transaction instead of per-feature calls.
+    // 1. With large batch_size (10,000), apply_elevation issues at most one batched fetch
+    //    and one SQLite write transaction each for the runs, the lifts and the spots.
     {
         let cache = CacheStore::open_in_memory().unwrap();
         let source = CountingElevation {
@@ -374,12 +374,11 @@ fn apply_elevation_and_associate_lift_stations_batch_fetches_by_batch_size() {
 
         osd_pipeline::elevation::apply_elevation(&mut formatted, &loader);
         let apply_batches = source.batch_sizes.lock().unwrap().clone();
-        assert_eq!(
-            apply_batches.len(),
-            1,
-            "apply_elevation should batch all feature coordinates into 1 fetch, got {apply_batches:?}"
+        assert!(
+            apply_batches.len() <= 3,
+            "apply_elevation should fetch at most once per kind of feature, got {apply_batches:?}"
         );
-        assert_eq!(cache.write_transaction_count(), 1);
+        assert_eq!(cache.write_transaction_count(), apply_batches.len() as u64);
     }
 
     // 2. associate_lift_stations batches all snapped station coordinates into 1 fetch (and respects
@@ -416,8 +415,8 @@ fn apply_elevation_and_associate_lift_stations_batch_fetches_by_batch_size() {
         assert_eq!(cache.write_transaction_count(), expected_calls as u64);
     }
 
-    // 3. With a small batch_size, every fetch is strictly bounded by batch_size and total calls
-    //    equal ceil(unique_cells / batch_size).
+    // 3. With a small batch_size, every fetch is strictly bounded by batch_size, and only the last
+    //    batch of each kind of feature may be short.
     {
         let batch_size = 15;
         let cache = CacheStore::open_in_memory().unwrap();
@@ -436,7 +435,7 @@ fn apply_elevation_and_associate_lift_stations_batch_fetches_by_batch_size() {
             "every batch must be <= {batch_size}: {batches:?}"
         );
         let total: usize = batches.iter().sum();
-        assert_eq!(batches.len(), total.div_ceil(batch_size));
+        assert!(batches.len() <= total.div_ceil(batch_size) + 2);
         assert_eq!(cache.write_transaction_count(), batches.len() as u64);
     }
 }

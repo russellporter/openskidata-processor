@@ -481,6 +481,10 @@ pub struct TerrainTileConfig {
 /// Default capacity of the in-memory decoded tile LRU cache (~96 MiB for 512x512 RGB tiles).
 pub const DEFAULT_DECODED_TILE_CACHE_CAPACITY: usize = 128;
 
+/// About how many decoded tiles one lookup holds at once, whatever number of tiles its points
+/// fall in.
+const MAX_TILES_IN_USE: usize = 128;
+
 type DecodedTileKey = (u32, i64, i64);
 
 /// Bounded least-recently-used cache of decoded terrain tiles in memory.
@@ -746,11 +750,7 @@ impl TerrainTileSource {
             if remaining.is_empty() {
                 break;
             }
-            // The interpolation setup of each remaining point, and the tiles all of them need,
-            // in the order first seen.
             let mut setups: Vec<(usize, InterpolationSetup)> = Vec::new();
-            let mut tile_order: Vec<(i64, i64)> = Vec::new();
-            let mut seen: HashSet<(i64, i64)> = HashSet::new();
             for &index in &remaining {
                 let [lat, lon] = coordinates[index];
                 let p = lon_lat_to_tile_pixel(lon, lat, zoom, self.config.tile_size);
@@ -764,55 +764,76 @@ impl TerrainTileSource {
                 ) else {
                     continue; // at the world boundary: stays without a height, next zoom
                 };
-                for corner in &setup.corners {
-                    if seen.insert((corner.tile_x, corner.tile_y)) {
-                        tile_order.push((corner.tile_x, corner.tile_y));
-                    }
-                }
                 setups.push((index, setup));
             }
 
+            // The points are read a window at a time, in order, so that however far apart they are
+            // no more than about `MAX_TILES_IN_USE` decoded tiles are held.
             let mut tiles: HashMap<(i64, i64), Fetched> = HashMap::new();
-            for batch in tile_order.chunks(self.config.tile_concurrency.max(1)) {
-                for (key, fetched) in batch.iter().zip(self.load_batch(zoom, batch)) {
-                    tiles.insert(*key, fetched);
-                }
-            }
-
-            for (index, setup) in &setups {
-                let corner_tiles: Vec<&Fetched> = setup
-                    .corners
-                    .iter()
-                    .map(|c| &tiles[&(c.tile_x, c.tile_y)])
-                    .collect();
-                if let Some(error) = corner_tiles.iter().find_map(|t| match t {
-                    Fetched::Failed(error) => Some(error),
-                    _ => None,
-                }) {
-                    results[*index] = Err(error.clone());
-                    continue;
-                }
-                if corner_tiles.iter().any(|t| matches!(t, Fetched::Missing)) {
-                    continue; // stays without a height, tries the next zoom
-                }
-                let heights: Vec<f64> = setup
-                    .corners
-                    .iter()
-                    .zip(&corner_tiles)
-                    .map(|(corner, tile)| match tile {
-                        Fetched::Tile(tile) => {
-                            tile.elevation_at(corner.pixel_x, corner.pixel_y, self.config.encoding)
+            let mut pending = setups.as_slice();
+            while !pending.is_empty() {
+                // The tiles these points need, in the order first seen.
+                let mut tile_order: Vec<(i64, i64)> = Vec::new();
+                let mut seen: HashSet<(i64, i64)> = HashSet::new();
+                let mut count = 0;
+                while count < pending.len() && tile_order.len() < MAX_TILES_IN_USE {
+                    for corner in &pending[count].1.corners {
+                        let key = (corner.tile_x, corner.tile_y);
+                        if !tiles.contains_key(&key) && seen.insert(key) {
+                            tile_order.push(key);
                         }
-                        _ => unreachable!("failed and missing tiles were handled"),
-                    })
-                    .collect();
-                results[*index] = Ok(Some(if setup.fx == 0.0 && setup.fy == 0.0 {
-                    heights[0]
-                } else {
-                    bilinear_interpolate(
-                        heights[0], heights[1], heights[2], heights[3], setup.fx, setup.fy,
-                    )
-                }));
+                    }
+                    count += 1;
+                }
+                let (ready, rest) = pending.split_at(count);
+                pending = rest;
+
+                for batch in tile_order.chunks(self.config.tile_concurrency.max(1)) {
+                    for (key, fetched) in batch.iter().zip(self.load_batch(zoom, batch)) {
+                        tiles.insert(*key, fetched);
+                    }
+                }
+
+                for (index, setup) in ready {
+                    let corner_tiles: Vec<&Fetched> = setup
+                        .corners
+                        .iter()
+                        .map(|c| &tiles[&(c.tile_x, c.tile_y)])
+                        .collect();
+                    if let Some(error) = corner_tiles.iter().find_map(|t| match t {
+                        Fetched::Failed(error) => Some(error),
+                        _ => None,
+                    }) {
+                        results[*index] = Err(error.clone());
+                        continue;
+                    }
+                    if corner_tiles.iter().any(|t| matches!(t, Fetched::Missing)) {
+                        continue; // stays without a height, tries the next zoom
+                    }
+                    let heights: Vec<f64> = setup
+                        .corners
+                        .iter()
+                        .zip(&corner_tiles)
+                        .map(|(corner, tile)| match tile {
+                            Fetched::Tile(tile) => tile.elevation_at(
+                                corner.pixel_x,
+                                corner.pixel_y,
+                                self.config.encoding,
+                            ),
+                            _ => unreachable!("failed and missing tiles were handled"),
+                        })
+                        .collect();
+                    results[*index] = Ok(Some(if setup.fx == 0.0 && setup.fy == 0.0 {
+                        heights[0]
+                    } else {
+                        bilinear_interpolate(
+                            heights[0], heights[1], heights[2], heights[3], setup.fx, setup.fy,
+                        )
+                    }));
+                }
+
+                // A missing or failed tile is remembered, so it is not asked for again.
+                tiles.retain(|_, tile| !matches!(tile, Fetched::Tile(_)));
             }
 
             remaining.retain(|&i| matches!(results[i], Ok(None)));

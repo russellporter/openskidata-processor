@@ -473,3 +473,39 @@ fn repeated_lookups_on_same_zoom_12_tile_decode_once_within_lru_limit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_lookup_across_many_tiles_does_not_hold_them_all() {
+    let tile_bytes = flat_png_tile(16);
+    let server = Server::start_bytes(Duration::ZERO, move |_, _, _| (200, tile_bytes.clone()));
+    let dir = scratch("tiles-in-use");
+    let config = TerrainTileConfig {
+        url_template: format!(
+            "{}/{{z}}/{{x}}/{{y}}.png",
+            server.url.trim_end_matches("/geo")
+        ),
+        encoding: TileEncoding::Mapbox,
+        tile_size: 16,
+        cache_dir: dir.clone(),
+        cache_max_tiles: 1000,
+        tile_concurrency: 4,
+        zooms: vec![12],
+    };
+    let source = TerrainTileSource::with_decoded_cache_capacity(config, 1).unwrap();
+
+    // The middles of 200 tiles along the equator, then the first again.
+    let mut points: Vec<[f64; 2]> = (0..200)
+        .map(|i| [-0.04, (f64::from(i) + 0.53) / 4096.0 * 360.0])
+        .collect();
+    points.push(points[0]);
+    let heights = source.fetch_elevations(&points, &[12]);
+    assert_eq!(heights.len(), 201);
+    for height in heights {
+        assert!(close(height.unwrap().unwrap(), 1234.5));
+    }
+    // By then the first tile had been let go, and it was decoded again from the disk cache.
+    assert_eq!(server.paths().len(), 200);
+    assert_eq!(source.decode_count(), 201);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
