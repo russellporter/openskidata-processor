@@ -634,8 +634,8 @@ struct Table {
     name: String,
     geometry_type_name: &'static str,
     insert: String,
-    rows: usize,
     bounds: [f64; 4],
+    envelopes: Vec<(i64, [f64; 4])>,
 }
 
 impl Table {
@@ -663,13 +663,13 @@ impl Table {
             ),
             name,
             geometry_type_name,
-            rows: 0,
             bounds: [
                 f64::INFINITY,
                 f64::INFINITY,
                 f64::NEG_INFINITY,
                 f64::NEG_INFINITY,
             ],
+            envelopes: Vec::new(),
         })
     }
 
@@ -691,7 +691,7 @@ impl Table {
         row.extend(values);
         db.prepare_cached(&self.insert)?
             .execute(params_from_iter(row))?;
-        self.rows += 1;
+        self.envelopes.push((db.last_insert_rowid(), e));
         Ok(())
     }
 
@@ -713,20 +713,14 @@ impl Table {
 
         let rtree = format!("rtree_{n}_geometry");
         db.execute(&RTREE.replace("{rtree}", &rtree), [])?;
-        // The bounds of every row come from the blobs just written, via the same envelope
-        // computation, so the index needs no SQL spatial functions to be built.
-        let mut read = db.prepare(&format!("SELECT id, geometry FROM \"{n}\""))?;
-        let mut rows = read.query([])?;
+        // The bounds of every row were buffered during insert, so the index needs neither
+        // SQL spatial functions nor a read-back pass over the geometry blobs.
         let mut insert = db.prepare(&format!(
             "INSERT OR REPLACE INTO \"{rtree}\" VALUES (?, ?, ?, ?, ?)"
         ))?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let geometry: Vec<u8> = row.get(1)?;
-            let e = blob_envelope(&geometry);
+        for &(id, e) in &self.envelopes {
             insert.execute(rusqlite::params![id, e[0], e[2], e[1], e[3]])?;
         }
-        drop(rows);
         for template in TRIGGERS {
             db.execute(
                 &template.replace("{rtree}", &rtree).replace("{table}", n),
@@ -735,65 +729,6 @@ impl Table {
         }
         Ok(())
     }
-}
-
-/// The envelope of a blob this module wrote: the WKB after the 8-byte header, scanned for its
-/// coordinate doubles. Only used to build the index, so it need only be correct for this
-/// writer's own geometries (little-endian, 2D).
-fn blob_envelope(blob: &[u8]) -> [f64; 4] {
-    fn u32_at(b: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-    }
-    fn f64_at(b: &[u8], at: usize) -> f64 {
-        f64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
-    }
-    fn walk(b: &[u8], at: &mut usize, e: &mut [f64; 4]) {
-        *at += 1; // byte order
-        let raw = u32_at(b, *at);
-        *at += 4;
-        let kind = raw & !WKB_Z;
-        // Three doubles a position if the geometry is elevated, else two.
-        let stride = if raw & WKB_Z != 0 { 24 } else { 16 };
-        let point = |at: &mut usize, e: &mut [f64; 4]| {
-            let (x, y) = (f64_at(b, *at), f64_at(b, *at + 8));
-            *at += stride;
-            *e = [e[0].min(x), e[1].min(y), e[2].max(x), e[3].max(y)];
-        };
-        match kind {
-            1 => point(at, e),
-            2 => {
-                let n = u32_at(b, *at);
-                *at += 4;
-                (0..n).for_each(|_| point(at, e));
-            }
-            3 => {
-                let rings = u32_at(b, *at);
-                *at += 4;
-                for _ in 0..rings {
-                    let n = u32_at(b, *at);
-                    *at += 4;
-                    (0..n).for_each(|_| point(at, e));
-                }
-            }
-            5 | 6 => {
-                let parts = u32_at(b, *at);
-                *at += 4;
-                for _ in 0..parts {
-                    walk(b, at, e);
-                }
-            }
-            other => panic!("unexpected WKB type {other}"),
-        }
-    }
-    let mut e = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    let mut at = 8;
-    walk(blob, &mut at, &mut e);
-    e
 }
 
 /// Writes a layer: its features split into one table per geometry type, tables created in
@@ -889,7 +824,6 @@ pub fn write_geopackage(path: &Path, layers: &Layers<'_>) -> Result<()> {
         false,
     )?;
     db.execute_batch("COMMIT")?;
-    db.execute_batch("VACUUM")?;
     Ok(())
 }
 
@@ -935,7 +869,7 @@ mod tests {
         let b = wkb(&multi, e);
         assert_eq!(&b[1..5], &(5u32 | 0x8000_0000).to_le_bytes());
         assert_eq!(&b[10..14], &(2u32 | 0x8000_0000).to_le_bytes());
-        assert_eq!(blob_envelope(&blob(&multi, e)), [0.0, 0.0, 5.0, 6.0]);
+        assert_eq!(envelope(&multi), [0.0, 0.0, 5.0, 6.0]);
     }
 
     #[test]
@@ -947,26 +881,243 @@ mod tests {
         assert_eq!(&b[10..14], &3u32.to_le_bytes());
     }
 
+    fn f32_down(x: f64) -> f64 {
+        let f = x as f32;
+        f64::from(if f64::from(f) > x { f.next_down() } else { f })
+    }
+
+    fn f32_up(x: f64) -> f64 {
+        let f = x as f32;
+        f64::from(if f64::from(f) < x { f.next_up() } else { f })
+    }
+
     #[test]
-    fn the_envelope_of_a_blob_matches_the_geometry() {
-        for geometry in [
-            Geometry::Point([3.0, 4.0]),
-            Geometry::LineString(vec![[0.0, 1.0], [5.0, -2.0]]),
-            Geometry::MultiLineString(vec![
-                vec![[0.0, 0.0], [1.0, 1.0]],
-                vec![[4.0, 4.0], [5.0, 6.0]],
-            ]),
-            Geometry::Polygon(vec![vec![[0.0, 0.0], [7.0, 0.0], [7.0, 3.0], [0.0, 0.0]]]),
-            Geometry::MultiPolygon(vec![
-                vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
-                vec![vec![[8.0, 9.0], [9.0, 9.0], [9.0, 10.0], [8.0, 9.0]]],
-            ]),
-        ] {
+    fn rtree_bounds_match_geometry_envelopes_and_file_has_no_freelist() {
+        let ski_area_point = Geometry::Point([3.123456, 4.654321]);
+        let ski_area_polygon = Geometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [7.25, 0.0],
+            [7.25, 3.5],
+            [0.0, 3.5],
+            [0.0, 0.0],
+        ]]);
+        let ski_area_multipolygon = Geometry::MultiPolygon(vec![
+            vec![vec![[10.0, 20.0], [11.0, 20.0], [11.0, 21.0], [10.0, 20.0]]],
+            vec![vec![
+                [18.5, 29.25],
+                [19.5, 29.25],
+                [19.5, 30.75],
+                [18.5, 29.25],
+            ]],
+        ]);
+        let lift_elevated_line = Geometry::LineString(vec![[0.1, 1.2], [5.3, -2.4]]);
+        let run_line = Geometry::LineString(vec![[-10.5, 45.1], [-10.2, 45.9]]);
+        let run_elevated_multi = Geometry::MultiLineString(vec![
+            vec![[0.0, 0.0], [1.0, 1.0]],
+            vec![[4.0, 4.0], [5.0, 6.0]],
+        ]);
+        let run_polygon =
+            Geometry::Polygon(vec![vec![[2.0, 2.0], [3.0, 2.0], [3.0, 4.0], [2.0, 2.0]]]);
+        let spot_point = Geometry::Point([-115.75, 51.125]);
+
+        let viewport_hint = json!({
+            "center": [0.0, 0.0],
+            "bearing": null,
+            "rotatedWidthMeters": 1.0,
+            "rotatedHeightMeters": 1.0,
+            "minCameraY": 0.0
+        });
+        let ski_area_props = |id: &str| -> SkiAreaProperties {
+            serde_json::from_value(json!({
+                "type": "skiArea",
+                "id": id,
+                "name": id,
+                "activities": ["downhill"],
+                "status": "operating",
+                "sources": [],
+                "runConvention": "europe",
+                "websites": [],
+                "wikidataID": null,
+                "places": [],
+                "viewportHint": viewport_hint
+            }))
+            .unwrap()
+        };
+        let lift_props: LiftProperties = serde_json::from_value(json!({
+            "type": "lift",
+            "id": "lift-1",
+            "name": "Lift 1",
+            "liftType": "chair_lift",
+            "status": "operating",
+            "ref": null,
+            "refFRCAIRN": null,
+            "description": null,
+            "occupancy": null,
+            "capacity": null,
+            "duration": null,
+            "detachable": null,
+            "bubble": null,
+            "heating": null,
+            "access": null,
+            "tunnel": null,
+            "oneway": null,
+            "stations": [],
+            "skiAreas": [],
+            "sources": [],
+            "websites": [],
+            "wikidataID": null,
+            "places": [],
+            "viewportHint": viewport_hint
+        }))
+        .unwrap();
+        let run_props = |id: &str| -> RunProperties {
+            serde_json::from_value(json!({
+                "type": "run",
+                "id": id,
+                "name": id,
+                "uses": ["downhill"],
+                "ref": null,
+                "status": "operating",
+                "description": null,
+                "difficulty": "easy",
+                "difficultyConvention": "europe",
+                "oneway": null,
+                "lit": null,
+                "gladed": null,
+                "patrolled": null,
+                "grooming": null,
+                "skiAreas": [],
+                "elevationProfile": null,
+                "sources": [],
+                "websites": [],
+                "wikidataID": null,
+                "places": [],
+                "viewportHint": viewport_hint
+            }))
+            .unwrap()
+        };
+        let spot_props: SpotProperties = serde_json::from_value(json!({
+            "type": "spot",
+            "spotType": "crossing",
+            "dismount": "no",
+            "id": "spot-1",
+            "skiAreas": [],
+            "sources": [],
+            "places": [],
+            "viewportHint": viewport_hint
+        }))
+        .unwrap();
+
+        let ski_areas = vec![
+            Feature {
+                geometry: ski_area_point.clone(),
+                elevations: None,
+                properties: ski_area_props("sa-pt"),
+            },
+            Feature {
+                geometry: ski_area_polygon.clone(),
+                elevations: None,
+                properties: ski_area_props("sa-poly"),
+            },
+            Feature {
+                geometry: ski_area_multipolygon.clone(),
+                elevations: None,
+                properties: ski_area_props("sa-mpoly"),
+            },
+        ];
+        let lifts = vec![Feature {
+            geometry: lift_elevated_line.clone(),
+            elevations: Some(vec![1200.0, 1850.0]),
+            properties: lift_props,
+        }];
+        let runs = vec![
+            Feature {
+                geometry: run_line.clone(),
+                elevations: None,
+                properties: run_props("run-line"),
+            },
+            Feature {
+                geometry: run_elevated_multi.clone(),
+                elevations: Some(vec![1000.0, 1100.0, 1200.0, 1300.0]),
+                properties: run_props("run-mline"),
+            },
+            Feature {
+                geometry: run_polygon.clone(),
+                elevations: None,
+                properties: run_props("run-poly"),
+            },
+        ];
+        let spots = vec![Feature {
+            geometry: spot_point.clone(),
+            elevations: None,
+            properties: spot_props,
+        }];
+
+        let path = std::env::temp_dir().join(format!(
+            "osd-gpkg-rtree-regression-{}.gpkg",
+            std::process::id()
+        ));
+        write_geopackage(
+            &path,
+            &Layers {
+                ski_areas: &ski_areas,
+                lifts: &lifts,
+                runs: &runs,
+                spots: &spots,
+            },
+        )
+        .unwrap();
+
+        let db = Connection::open(&path).unwrap();
+        let freelist_count: i64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert_eq!(freelist_count, 0);
+
+        let expected: Vec<(&str, i64, Geometry)> = vec![
+            (
+                "ski_areas_point",
+                1,
+                Geometry::Point(turf::centroid(&[&ski_area_point])),
+            ),
+            (
+                "ski_areas_point",
+                2,
+                Geometry::Point(turf::centroid(&[&ski_area_polygon])),
+            ),
+            (
+                "ski_areas_point",
+                3,
+                Geometry::Point(turf::centroid(&[&ski_area_multipolygon])),
+            ),
+            ("ski_areas_multipolygon", 1, ski_area_polygon),
+            ("ski_areas_multipolygon", 2, ski_area_multipolygon),
+            ("lifts_linestring", 1, lift_elevated_line),
+            ("runs_linestring", 1, run_line),
+            ("runs_multilinestring", 1, run_elevated_multi),
+            ("runs_multipolygon", 1, run_polygon),
+            ("spots_point", 1, spot_point),
+        ];
+
+        for (table, id, geom) in expected {
+            let (minx, maxx, miny, maxy): (f64, f64, f64, f64) = db
+                .query_row(
+                    &format!(
+                        "SELECT minx, maxx, miny, maxy FROM \"rtree_{table}_geometry\" WHERE id = ?"
+                    ),
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            let e = envelope(&geom);
             assert_eq!(
-                blob_envelope(&blob(&geometry, None)),
-                envelope(&geometry),
-                "{geometry:?}"
+                [minx, miny, maxx, maxy],
+                [f32_down(e[0]), f32_down(e[1]), f32_up(e[2]), f32_up(e[3])],
+                "R-tree mismatch for {table} row {id}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }
