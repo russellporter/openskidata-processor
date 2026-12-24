@@ -251,3 +251,129 @@ fn cells_asked_for_at_the_same_moment_share_one_request() {
     });
     assert_eq!(server.request_count(), 1);
 }
+
+#[test]
+fn preload_populates_memo_in_batched_reads() {
+    let server = Server::start(Duration::ZERO, |_, _| (200, VIENNA.into()));
+    let cache = CacheStore::open_in_memory().unwrap();
+    let positions: Vec<[f64; 2]> = (0..10).map(position).collect();
+
+    // Seed cache with a first geocoder instance.
+    let seeder = geocoder(&server, &cache);
+    seeder.preload(&positions);
+    for &p in &positions {
+        seeder.geocode(p).unwrap().unwrap();
+    }
+    seeder.flush();
+    assert_eq!(server.request_count(), 10);
+
+    // A fresh geocoder preloads in chunks of 4 (10 unique cells -> 3 read transactions).
+    let reads_before = cache.json_read_transaction_count();
+    let warm = geocoder(&server, &cache).with_preload_chunk_size(4);
+    let mut with_dupes = positions.clone();
+    with_dupes.extend_from_slice(&positions);
+    warm.preload(&with_dupes);
+    assert_eq!(
+        cache.json_read_transaction_count() - reads_before,
+        3,
+        "10 unique cells with chunk size 4 should use 3 batched read transactions"
+    );
+
+    // Subsequent lookups hit memo with zero additional SQLite reads and zero HTTP calls.
+    let reads_after_preload = cache.json_read_transaction_count();
+    for &p in &positions {
+        let place = warm.geocode(p).unwrap().unwrap();
+        assert_eq!(place.iso3166_1_alpha2, "AT");
+    }
+    assert_eq!(cache.json_read_transaction_count(), reads_after_preload);
+    assert_eq!(server.request_count(), 10);
+}
+
+#[test]
+fn remote_releases_http_permits_before_sqlite_writes() {
+    let dir =
+        std::env::temp_dir().join(format!("osd-enrich-permit-release-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cache.db");
+
+    let cache = CacheStore::open(&path).unwrap();
+    let server = Server::start(Duration::ZERO, |_, _| (200, VIENNA.into()));
+    let positions: Vec<[f64; 2]> = (0..8).map(position).collect();
+
+    // Preload all 8 positions (all misses) and set write_batch_size(1) so each remote miss
+    // immediately attempts a SQLite write without any pre-HTTP CacheStore reads blocking threads.
+    let client = geocoder(&server, &cache).with_write_batch_size(1);
+    client.preload(&positions);
+
+    // Hold an exclusive SQLite write lock so CacheStore::set_json_many blocks until released.
+    let locker = rusqlite::Connection::open(&path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    // Launch 8 concurrent requests (more than the 4 HTTP concurrency permits).
+    // If permits were held during SQLite writes, at most 4 HTTP requests could reach the server.
+    let mut reached_while_locked = 0usize;
+    std::thread::scope(|scope| {
+        for &p in &positions {
+            let client = &client;
+            scope.spawn(move || client.geocode(p).unwrap().unwrap());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while server.request_count() < 8 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reached_while_locked = server.request_count();
+        // Always release the SQLite write lock so blocked threads finish cleanly.
+        locker.execute_batch("ROLLBACK;").unwrap();
+    });
+    client.flush();
+    assert_eq!(
+        reached_while_locked, 8,
+        "all 8 HTTP requests must reach the server while SQLite writes are blocked"
+    );
+    assert_eq!(cache.counts().unwrap().geocoding_photon, 8);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batched_remote_misses_commit_fewer_write_transactions_and_flush_on_limit_flush_and_drop() {
+    let server = Server::start(Duration::ZERO, |_, _| (200, VIENNA.into()));
+    let cache = CacheStore::open_in_memory().unwrap();
+    let positions: Vec<[f64; 2]> = (0..10).map(position).collect();
+
+    // 10 unique misses with write_batch_size = 4:
+    // - 2 automatic commits at 4 and 8 entries
+    // - 1 final commit on flush() for the remaining 2 entries
+    // Total = 3 write transactions instead of 10.
+    let client = geocoder(&server, &cache).with_write_batch_size(4);
+    client.preload(&positions);
+    assert_eq!(cache.json_read_transaction_count(), 1);
+    for &p in &positions {
+        client.geocode(p).unwrap().unwrap();
+    }
+    assert_eq!(
+        cache.json_read_transaction_count(),
+        1,
+        "preloaded misses should not re-query SQLite per cell"
+    );
+    assert_eq!(cache.json_write_transaction_count(), 2);
+    assert_eq!(cache.counts().unwrap().geocoding_photon, 8);
+
+    client.flush();
+    assert_eq!(cache.json_write_transaction_count(), 3);
+    assert_eq!(cache.counts().unwrap().geocoding_photon, 10);
+
+    // Verify Drop flushes buffered writes even if flush() is not explicitly called.
+    let more: Vec<[f64; 2]> = (10..13).map(position).collect();
+    {
+        let dropping = geocoder(&server, &cache).with_write_batch_size(10);
+        dropping.preload(&more);
+        for &p in &more {
+            dropping.geocode(p).unwrap().unwrap();
+        }
+        assert_eq!(cache.counts().unwrap().geocoding_photon, 10);
+    }
+    assert_eq!(cache.json_write_transaction_count(), 4);
+    assert_eq!(cache.counts().unwrap().geocoding_photon, 13);
+}
