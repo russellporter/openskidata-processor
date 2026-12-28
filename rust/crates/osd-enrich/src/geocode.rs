@@ -203,6 +203,13 @@ pub trait Geocoder: Sync {
     /// `Geocoder.geocode`: the place at `position`, or `None` where there is none. An error is
     /// a failed lookup (the network, a bad response), which fails the object being geocoded.
     fn geocode(&self, position: Position) -> Result<Option<Place>, String>;
+
+    /// Preloads cached entries for `positions` in batches and enables deferred write batching
+    /// until [`Self::flush`] is called.
+    fn preload(&self, _positions: &[Position]) {}
+
+    /// Flushes any buffered cache writes from prior lookups.
+    fn flush(&self) {}
 }
 
 /// `Geocoder.geocodeGeometry`: the distinct places along a geometry (sampled every kilometre),

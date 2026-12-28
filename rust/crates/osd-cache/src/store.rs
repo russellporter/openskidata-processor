@@ -46,6 +46,8 @@ pub type ElevationLookup = Option<Option<f32>>;
 pub struct CacheStore {
     connection: Mutex<Connection>,
     write_transactions: AtomicU64,
+    json_read_transactions: AtomicU64,
+    json_write_transactions: AtomicU64,
 }
 
 /// How many entries each cache holds.
@@ -91,12 +93,25 @@ impl CacheStore {
         Ok(CacheStore {
             connection: Mutex::new(connection),
             write_transactions: AtomicU64::new(0),
+            json_read_transactions: AtomicU64::new(0),
+            json_write_transactions: AtomicU64::new(0),
         })
     }
 
-    /// Number of SQLite write transactions committed by [`Self::set_elevation_many`].
+    /// Number of SQLite write transactions committed by [`Self::set_elevation_many`] and
+    /// [`Self::set_json_many`].
     pub fn write_transaction_count(&self) -> u64 {
         self.write_transactions.load(Ordering::Relaxed)
+    }
+
+    /// Number of SQLite read transactions committed by [`Self::get_json_many`].
+    pub fn json_read_transaction_count(&self) -> u64 {
+        self.json_read_transactions.load(Ordering::Relaxed)
+    }
+
+    /// Number of SQLite write transactions committed by [`Self::set_json_many`].
+    pub fn json_write_transaction_count(&self) -> u64 {
+        self.json_write_transactions.load(Ordering::Relaxed)
     }
 
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -166,19 +181,28 @@ impl CacheStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<Vec<Option<String>>> {
-        let connection = self.connection();
-        let mut statement = connection
-            .prepare_cached("SELECT value, ts FROM json_cache WHERE kind = ? AND key = ?")?;
-        keys.iter()
-            .map(|key| {
-                let row = statement
-                    .query_row(params![kind as i64, key], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .optional()?;
-                Ok(row.and_then(|(value, ts)| (!expired(ts, now_ms, ttl_ms)).then_some(value)))
-            })
-            .collect()
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        let results = {
+            let mut statement = transaction
+                .prepare_cached("SELECT value, ts FROM json_cache WHERE kind = ? AND key = ?")?;
+            keys.iter()
+                .map(|key| {
+                    let row = statement
+                        .query_row(params![kind as i64, key], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })
+                        .optional()?;
+                    Ok(row.and_then(|(value, ts)| (!expired(ts, now_ms, ttl_ms)).then_some(value)))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        transaction.commit()?;
+        self.json_read_transactions.fetch_add(1, Ordering::Relaxed);
+        Ok(results)
     }
 
     /// Stores JSON values, stamped `now_ms`, replacing any there. The last of repeated keys wins.
@@ -188,6 +212,9 @@ impl CacheStore {
         entries: &[(String, String)],
         now_ms: i64,
     ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let unique: HashMap<&str, &str> = entries
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -204,6 +231,8 @@ impl CacheStore {
             }
         }
         transaction.commit()?;
+        self.write_transactions.fetch_add(1, Ordering::Relaxed);
+        self.json_write_transactions.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -504,6 +533,123 @@ mod tests {
             reads += 1;
         }
         writer.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_json_many_is_a_noop_on_empty_slices() {
+        let dir =
+            std::env::temp_dir().join(format!("osd-cache-empty-json-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+
+        let store = CacheStore::open(&path).unwrap();
+        let locker = Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        // Empty slice must not open a write transaction, so it succeeds despite the lock.
+        store
+            .set_json_many(CacheKind::GeocodingPhoton, &[], 1000)
+            .unwrap();
+        assert_eq!(store.json_write_transaction_count(), 0);
+        assert_eq!(store.write_transaction_count(), 0);
+
+        // Non-empty slice must attempt a write transaction and fail while locked.
+        store
+            .connection()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        assert!(
+            store
+                .set_json_many(
+                    CacheKind::GeocodingPhoton,
+                    &[("u0yjjd".to_owned(), "{}".to_owned())],
+                    1000,
+                )
+                .is_err()
+        );
+        assert_eq!(store.json_write_transaction_count(), 0);
+
+        locker.execute_batch("ROLLBACK;").unwrap();
+        store
+            .set_json_many(
+                CacheKind::GeocodingPhoton,
+                &[("u0yjjd".to_owned(), "{}".to_owned())],
+                1000,
+            )
+            .unwrap();
+        assert_eq!(store.json_write_transaction_count(), 1);
+        assert_eq!(store.write_transaction_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_json_many_runs_in_a_single_read_transaction() {
+        let dir =
+            std::env::temp_dir().join(format!("osd-cache-json-read-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+
+        let store = CacheStore::open(&path).unwrap();
+        let keys: Vec<String> = (1..=200).map(|k| format!("k{k:05}")).collect();
+        let initial: Vec<(String, String)> = keys
+            .iter()
+            .map(|k| (k.clone(), "{\"v\":1}".into()))
+            .collect();
+        store
+            .set_json_many(CacheKind::GeocodingPhoton, &initial, 1000)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_json_many(CacheKind::GeocodingPhoton, &[], 1000, 0)
+                .unwrap(),
+            Vec::<Option<String>>::new()
+        );
+        assert_eq!(store.json_read_transaction_count(), 0);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_writer = std::sync::Arc::clone(&stop);
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut conn = Connection::open(&writer_path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let kind = CacheKind::GeocodingPhoton as i64;
+            for version in 2u32..=200 {
+                let v = format!("{{\"v\":{version}}}");
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE json_cache SET value = ? WHERE kind = ? AND key = 'k00001'",
+                    params![&v, kind],
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE json_cache SET value = ? WHERE kind = ? AND key = 'k00200'",
+                    params![&v, kind],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            stop_writer.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0u64;
+        while !stop.load(Ordering::Acquire) || reads < 20 {
+            let values = store
+                .get_json_many(CacheKind::GeocodingPhoton, &keys, 1000, 0)
+                .unwrap();
+            assert_eq!(
+                values[0], values[199],
+                "first and last key must be read from the same WAL snapshot"
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
+        assert_eq!(store.json_read_transaction_count(), reads);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

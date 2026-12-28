@@ -36,7 +36,7 @@ use openskidata_format::{
     FeatureType, LiftType, RunDifficulty, RunGrooming, RunUse, SkiAreaActivity, SourceType, Status,
 };
 use osd_enrich::elevation::{ElevationLoader, geometry_elevations};
-use osd_enrich::geocode::{Geocoder, geocode_geometry};
+use osd_enrich::geocode::{Geocoder, extract_points_along_geometry, geocode_geometry};
 use osd_enrich::places::{sort_places, unique_places};
 use osd_osm::element::{Geometry, Position};
 use osd_store::feature_id::feature_id;
@@ -1679,7 +1679,30 @@ impl Engine {
 
     /// `augmentSkiAreasBasedOnAssignedLiftsAndRuns`.
     fn augment_ski_areas(&mut self, geocoder: Option<&dyn Geocoder>) {
-        for ski_area in self.ski_areas(false, None) {
+        let ski_areas = self.ski_areas(false, None);
+        if let Some(geocoder) = geocoder {
+            let centroids: Vec<Position> = ski_areas
+                .iter()
+                .filter_map(|&ski_area| {
+                    let id = &self.objects[ski_area].key;
+                    let members = self.members_of(id);
+                    let no_skimap_source = !self.objects[ski_area]
+                        .ski_area_properties()
+                        .sources
+                        .iter()
+                        .any(|s| s.source_type == SourceType::SkimapOrg);
+                    if members.is_empty() && no_skimap_source {
+                        return None;
+                    }
+                    if members.iter().any(|&m| !self.places_of(m).is_empty()) {
+                        return None;
+                    }
+                    Some(turf::centroid(&[&self.objects[ski_area].geometry]))
+                })
+                .collect();
+            geocoder.preload(&centroids);
+        }
+        for ski_area in ski_areas {
             let id = self.objects[ski_area].key.clone();
             let members = self.members_of(&id);
             let no_skimap_source = !self.objects[ski_area]
@@ -1872,12 +1895,20 @@ impl Engine {
         step("associate lift stations", || {
             self.associate_lift_stations(enrichment.elevation)
         });
-        step("augment ski areas", || self.augment_ski_areas(geocoder));
+        step("augment ski areas", || {
+            self.augment_ski_areas(geocoder);
+            if let Some(geocoder) = geocoder {
+                geocoder.flush();
+            }
+        });
         step("remove ski areas without a geometry", || {
             self.remove_ski_areas_without_geometry()
         });
         step("add stations in unmapped buildings", || {
-            self.add_stations_in_unmapped_buildings(geocoder)
+            self.add_stations_in_unmapped_buildings(geocoder);
+            if let Some(geocoder) = geocoder {
+                geocoder.flush();
+            }
         });
     }
 
@@ -1894,10 +1925,17 @@ impl Engine {
                 o.alive && !o.is_ski_area()
             })
             .collect();
+        let points: Vec<Position> = targets
+            .iter()
+            .filter_map(|&i| extract_points_along_geometry(&self.objects[i].geometry, 1.0).ok())
+            .flatten()
+            .collect();
+        geocoder.preload(&points);
         let results: Vec<(usize, Result<Vec<Place>, String>)> = targets
             .par_iter()
             .map(|&i| (i, geocode_geometry(geocoder, &self.objects[i].geometry)))
             .collect();
+        geocoder.flush();
         for (i, result) in results {
             match result {
                 Ok(places) => match &mut self.objects[i].payload {
